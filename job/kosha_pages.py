@@ -218,7 +218,7 @@ def _read_pages(prof, a):
     import fitz
     pdf = fetch_pdf(prof.get("pdf_url") or prof["url"], TMP / f"{prof['id']}.pdf")
     first_model = kz.E("KOSHA_MODEL") or kz.E("GEMINI_MODEL")
-    chain = [first_model] + [m.strip() for m in kz.E("GEMINI_FALLBACK_MODELS").split(",") if m.strip()]
+    chain = [first_model, kz.E("GEMINI_MODEL")] + [m.strip() for m in kz.E("GEMINI_FALLBACK_MODELS").split(",") if m.strip()]
     pool = ai.Pool(models=chain)
     doc = fitz.open(str(pdf))
     prompt, ok = page_prompt(prof), 0
@@ -230,6 +230,8 @@ def _read_pages(prof, a):
         try:
             data = pool.ask(SYSTEM, prompt, image=raw, mime="image/jpeg", validate=_check)
         except ai.Exhausted as e:
+            if "no working API key" in str(e):
+                print("::error::Google rejected every key in GEMINI_API_KEYS. Replace the secret; see the XX lines above.")
             print(f"stopped at page {n}: {e} (the next run continues here)")
             break
         except RuntimeError as e:
