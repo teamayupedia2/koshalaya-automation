@@ -1,0 +1,75 @@
+name: Kosha import (scanned dictionary -> Koshalaya drafts)
+
+# Reads a scanned kosha (dictionary) page by page with the AI, then writes review drafts into Koshalaya.
+# Books are described by profiles in kosha/<name>.json; the scheduled run does the names listed in kosha/enabled.txt.
+# Progress is cached, so a quota stop just continues next day. Drafts are written once every page of the range is read.
+
+on:
+  schedule:
+    - cron: "0 10 * * *"       # once a day, a few hours after the free Gemini quota resets
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Profile name (file in kosha/ without .json). Empty = every name in enabled.txt"
+        default: ""
+      first:
+        description: "First PDF page (empty = pdf_first of the profile)"
+        default: ""
+      last:
+        description: "Last PDF page (empty = pdf_last of the profile)"
+        default: ""
+      max_pages:
+        description: "Pages to read in this run (e.g. 5 for a test). Empty = KOSHA_MAX_PAGES_PER_RUN"
+        default: ""
+      allow_restricted:
+        description: "Also import a book marked 'restricted' (only with permission)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: koshalaya-ai
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
+      KOSHALAYA_TOKEN: ${{ secrets.KOSHALAYA_TOKEN }}
+      KOSHALAYA_PROJECT_ID: ${{ vars.KOSHALAYA_PROJECT_ID }}
+      KOSHA_STATE: ${{ github.workspace }}/.kosha_state
+      KOSHA_TMP: ${{ github.workspace }}/.kosha_tmp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      - uses: actions/cache/restore@v4
+        with:
+          path: .kosha_state
+          key: kosha-${{ github.run_id }}
+          restore-keys: kosha-
+      - name: Read pages and write drafts
+        env:
+          PROFILE: ${{ inputs.profile }}
+          FIRST: ${{ inputs.first }}
+          LAST: ${{ inputs.last }}
+          MAXP: ${{ inputs.max_pages }}
+          RESTRICTED: ${{ inputs.allow_restricted && '--allow-restricted' || '' }}
+        run: python job/kosha_pages.py auto --profile "$PROFILE" --first "${FIRST:-0}" --last "${LAST:-0}" --max-pages "${MAXP:-0}" $RESTRICTED
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: .kosha_state
+          key: kosha-${{ github.run_id }}
+      - name: Keep the drafts file
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kosha-drafts
+          path: kosha_drafts_*.json
+          if-no-files-found: ignore

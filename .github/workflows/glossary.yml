@@ -1,0 +1,60 @@
+name: Glossary (link words, draft entries, export)
+
+# Every run: (1) fills the empty entryId of chapterWords words for lemmas Koshalaya has now (no AI),
+# (2) finds the words your verses use that Koshalaya does not have, most used first, and has the AI write DRAFT entries.
+# Drafts wait in Koshalaya (glossaryDraft); people approve or edit them on the review website (review-app, Cloudflare Pages).
+# "export" turns approved drafts into a patch file for  python sanskrit_glossary.py patch FILE  (download it from the run's Artifacts).
+# Settings: job/settings.env.
+
+on:
+  schedule:
+    - cron: "45 3 * * *"       # UTC (India = +5:30): 09:15 and 21:15 IST. Delete a line to run less often.
+    - cron: "45 15 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "What to run"
+        type: choice
+        options: [auto, relink, draft, status, export]
+        default: auto
+      limit:
+        description: "draft: at most this many lemmas in this run (empty = GLOSS_MAX_LEMMAS_PER_RUN)"
+        default: ""
+      mark_exported:
+        description: "export: mark the exported drafts as exported (tick this after you applied the patch)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: koshalaya-ai          # one AI job at a time, so they never compete for the same API quota
+  cancel-in-progress: false
+
+jobs:
+  glossary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
+      KOSHALAYA_TOKEN: ${{ secrets.KOSHALAYA_TOKEN }}
+      SAMHITALAY_TOKEN: ${{ secrets.SAMHITALAY_TOKEN }}
+      KOSHALAYA_PROJECT_ID: ${{ vars.KOSHALAYA_PROJECT_ID }}
+      SAMHITALAY_PROJECT_ID: ${{ vars.SAMHITALAY_PROJECT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Glossary job
+        env:
+          MODE: ${{ inputs.mode || 'auto' }}
+          LIMIT: ${{ inputs.limit }}
+          MARK: ${{ inputs.mark_exported && '--mark-exported' || '' }}
+        run: python job/glossary_ai_daily.py --mode "$MODE" --limit "${LIMIT:-0}" $MARK
+      - name: Keep the patch file
+        if: ${{ inputs.mode == 'export' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: glossary-patch
+          path: glossary_patch_*.json
+          if-no-files-found: ignore

@@ -1,0 +1,19 @@
+{
+  "id": "short-slug-of-the-kosha",
+  "name": "Full title, author, year, press",
+  "short_name": "Short citation used in every `source` field",
+  "credit": "author / commentator / publisher",
+  "work_code": "",
+  "archive_id": "",
+  "url": "https://archive.org/details/...",
+  "pdf_url": "https://archive.org/download/<id>/<file>.pdf",
+  "source_status": "verify",
+  "license_note": "",
+  "pdf_first": null,
+  "pdf_last": null,
+  "layout": "Describe one entry in one or two sentences: what is bold, what follows, how languages are marked.",
+  "language_abbreviations": {},
+  "gram_abbreviations": {},
+  "reference_abbreviations": {},
+  "_verify": ""
+}

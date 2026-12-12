@@ -1,0 +1,17 @@
+name: Check (syntax)
+
+# Quick safety net on every push: every Python file must at least compile. Catches typos before the scheduled jobs run.
+on:
+  push:
+  pull_request:
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m py_compile job/*.py local/*.py
+      - run: python -c "import json,glob; [json.load(open(f, encoding='utf-8')) for f in glob.glob('kosha/*.json')]"

@@ -1,0 +1,58 @@
+{
+  "id": "ashtanga-hridaya-kosha",
+  "name": "Ashtanga Hridaya Kosha with commentary (K. M. Vaidya, 1936, The Mangalodayam Press)",
+  "short_name": "Ashtanga Hridaya Kosha (K. M. Vaidya, 1936)",
+  "credit": "K. M. Vaidya (commentary); The Mangalodayam Press, 1936",
+  "work_code": "AH",
+  "archive_id": "mesg_the-ashtang-hriday-kosh-with-comm.-by-k.-m.-vaidya-1936-the-mangalodayam-press",
+  "url": "https://archive.org/details/mesg_the-ashtang-hriday-kosh-with-comm.-by-k.-m.-vaidya-1936-the-mangalodayam-press",
+  "pdf_url": "https://archive.org/download/mesg_the-ashtang-hriday-kosh-with-comm.-by-k.-m.-vaidya-1936-the-mangalodayam-press/The%20Ashtang%20Hriday%20Kosh%20With%20Comm.%20by%20K.%20M.%20Vaidya%201936%20-%20The%20Mangalodayam%20Press.pdf",
+  "source_status": "verify",
+  "license_note": "archive.org shows CC0 1.0 (set by the uploader, Gurukul Kangri collection). The book is from 1936: confirm its real copyright status before publishing, then run source-set with --status public-domain.",
+  "pdf_first": null,
+  "pdf_last": null,
+  "layout": "Two-column-free pages, one entry per headword. Entry = bold headword, then (often) a source reference such as 'सू. ६ etc.', then a Sanskrit explanation in quotation marks quoting commentators, then glosses in other languages, each introduced by a language abbreviation, ending with English and a Latin botanical/zoological name where relevant.",
+  "language_abbreviations": {
+    "मरा.": "mr",
+    "म.": "mr",
+    "गुज.": "gu",
+    "गु.": "gu",
+    "हि.": "hi",
+    "इं.": "en",
+    "ई.": "en",
+    "ल.": "la"
+  },
+  "gram_abbreviations": {
+    "पु.": {
+      "pos": "noun",
+      "linga": "masculine"
+    },
+    "स्त्री.": {
+      "pos": "noun",
+      "linga": "feminine"
+    },
+    "न.": {
+      "pos": "noun",
+      "linga": "neuter"
+    },
+    "नपुं.": {
+      "pos": "noun",
+      "linga": "neuter"
+    },
+    "त्रि.": {
+      "pos": "adjective"
+    },
+    "अव्य.": {
+      "pos": "indeclinable"
+    }
+  },
+  "reference_abbreviations": {
+    "सू.": "Sutrasthana",
+    "शा.": "Sharirasthana",
+    "नि.": "Nidanasthana",
+    "चि.": "Chikitsasthana",
+    "कल्प.": "Kalpasthana",
+    "उ.": "Uttarasthana"
+  },
+  "_verify": "These abbreviation lists are guesses from ONE page. Read the book's own abbreviation list (usually in the preface) and correct them before the full run."
+}

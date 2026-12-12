@@ -1,0 +1,12 @@
+.env
+node_modules/
+dist/
+__pycache__/
+*.pyc
+*.bak
+.kosha_state/
+.kosha_tmp/
+work/
+glossary_patch_*.json
+kosha_drafts_*.json
+*.pdf

@@ -1,0 +1,3 @@
+# One profile name per line (file name in this folder without .json). The scheduled run reads these books.
+# Set pdf_first / pdf_last in the profile first. A book marked "restricted" is never imported.
+ashtanga_hridaya_kosha
