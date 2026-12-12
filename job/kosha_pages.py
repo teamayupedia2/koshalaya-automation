@@ -34,6 +34,10 @@ SYSTEM = ("You read scanned pages of a printed Sanskrit/Ayurveda kosha (dictiona
 
 
 def load_profile(name):
+    if name.lower().startswith("http"):            # a link instead of a profile name: ad-hoc profile, give --first/--last
+        slug = re.sub(r"[^a-z0-9]+", "-", name.lower().rstrip("/").split("/")[-1])[:40].strip("-") or "adhoc"
+        return {"_name": name, "id": "adhoc-" + slug, "name": name, "short_name": name, "url": name, "pdf_url": name,
+                "source_status": "verify", "language_abbreviations": {}, "gram_abbreviations": {}, "reference_abbreviations": {}}
     f = ROOT / "kosha" / f"{name}.json"
     if not f.exists():
         sys.exit(f"profile not found: {f}")
@@ -43,6 +47,39 @@ def load_profile(name):
         p.setdefault(k, {})
     p.setdefault("short_name", p.get("name", name))
     return p
+
+
+JOB_FIELDS = ('{_id, name, slug, url, workCode, credit, layout, pdfFirst, pdfLast, status, '
+              '"langAbbr": langAbbr[]{label, lang}, "refAbbr": refAbbr[]{label, meaning}}')
+
+
+def profile_from_job(d):
+    """A `koshaJob` document (made by the review website's "Add kosha" tab) -> the same profile dict as a kosha/<name>.json file."""
+    return {"_name": d["slug"], "_job": d["_id"], "id": d["slug"], "name": d["name"], "short_name": d["name"],
+            "url": d["url"], "pdf_url": d["url"], "work_code": d.get("workCode") or "", "credit": d.get("credit") or "",
+            "layout": d.get("layout") or "", "pdf_first": d.get("pdfFirst"), "pdf_last": d.get("pdfLast"), "source_status": "verify",
+            "language_abbreviations": {a["label"]: a["lang"] for a in d.get("langAbbr") or [] if a.get("label") and a.get("lang")},
+            "gram_abbreviations": {},
+            "reference_abbreviations": {a["label"]: a["meaning"] for a in d.get("refAbbr") or [] if a.get("label") and a.get("meaning")}}
+
+
+def report(prof, **fields):
+    """Progress of an app-created kosha, shown in the review website (tab "Add kosha"). Never stops the job."""
+    jid = prof.get("_job")
+    if not jid:
+        return
+    run = os.environ.get("GITHUB_RUN_ID")
+    if run:
+        fields["lastRunUrl"] = f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{run}"
+    fields["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    try:
+        kz.koshalaya().mutate([{"patch": {"id": jid, "set": fields}}])
+    except Exception as e:
+        print(f"(progress not saved: {' '.join(str(e).split())[:120]})")
+
+
+def pages_read(prof, r):
+    return sum(1 for n in range(r[0], r[1] + 1) if (_out(prof) / f"p{n:04d}.json").exists())
 
 
 def page_prompt(prof):
@@ -63,7 +100,7 @@ def page_prompt(prof):
         "  \"raw\": the complete printed text of the entry exactly as you read it,\n"
         "  \"conf\": high | medium | low\n}\n"
         "Rules: entries in reading order (if the image shows two pages side by side, read the LEFT page first, columns top to bottom); ignore running headers, "
-        "page numbers, footers and 'Digitized by' lines; one ENTRY per headword; if the page has no dictionary entries return {\"printed_page\": \"\", \"entries\": []}.")
+        "page numbers, footers and 'Digitized by' lines; also ignore title pages, prefaces, contents, abbreviation lists and indexes (they are not dictionary entries); one ENTRY per headword; if the page has no dictionary entries return {\"printed_page\": \"\", \"entries\": []}.")
 
 
 def resolve_url(url):
@@ -133,7 +170,40 @@ def _check(obj):
     return obj
 
 
+def ensure_range(prof, a):
+    """No first/last page given: read the whole book (the AI skips title page, preface, abbreviation list and index by itself)."""
+    if (a.first or prof.get("pdf_first")) and (a.last or prof.get("pdf_last")):
+        return
+    if not _gate(prof, a.allow_restricted):
+        return
+    import fitz
+    pdf = fetch_pdf(prof.get("pdf_url") or prof["url"], TMP / f"{prof['id']}.pdf")
+    n = fitz.open(str(pdf)).page_count
+    prof["pdf_first"] = a.first or prof.get("pdf_first") or 1
+    prof["pdf_last"] = a.last or prof.get("pdf_last") or n
+    print(f"{prof['_name']}: no page range given, reading the whole book (pages {prof['pdf_first']}-{prof['pdf_last']})")
+    report(prof, pdfFirst=int(prof["pdf_first"]), pdfLast=int(prof["pdf_last"]))
+
+
 def cmd_read(prof, a):
+    ensure_range(prof, a)
+    r = _range(prof, a)
+    if r:
+        report(prof, status="reading", message="Reading pages", pagesTotal=r[1] - r[0] + 1, pagesRead=pages_read(prof, r))
+    try:
+        _read_pages(prof, a)
+    except SystemExit as e:
+        report(prof, status="error", message=str(e.code)[:300])
+        raise
+    except Exception as e:
+        report(prof, status="error", message=" ".join(str(e).split())[:300])
+        raise
+    if r:
+        n, total = pages_read(prof, r), r[1] - r[0] + 1
+        report(prof, status="reading", pagesRead=n, message=("Every page is read; writing the drafts" if n >= total else f"{n} of {total} pages read; the next run continues"))
+
+
+def _read_pages(prof, a):
     if not _gate(prof, a.allow_restricted):
         return
     r = _range(prof, a)
@@ -301,24 +371,47 @@ def cmd_drafts(prof, a):
         print(f"{len(docs)} drafts written to Koshalaya (review them on the review website)")
     elif docs:
         print("KOSHALAYA_TOKEN is not set: drafts were only saved in the file above.")
+    report(prof, status="drafts_ready" if docs else "error", draftsNew=stats["new"], draftsAdd=stats["add"], headwords=len(groups),
+           message=(f"{len(docs)} drafts are waiting in the Glossary tab" if docs else "No drafts could be made from the pages that were read (check the page range and the book's layout)"))
 
 
 def cmd_auto(a):
-    lst = ROOT / "kosha" / "enabled.txt"
-    names = [a.profile] if a.profile else [x.strip() for x in lst.read_text(encoding="utf-8").splitlines() if x.strip() and not x.strip().startswith("#")]
-    if not names:
-        print("kosha/enabled.txt is empty and no --profile was given: nothing to do.")
+    kosh = kz.koshalaya()
+    profs = []
+    if a.job:
+        d = kosh.query('*[_type == "koshaJob" && slug == $s][0]' + JOB_FIELDS, {"s": a.job})
+        if not d:
+            sys.exit(f"kosha job {a.job} not found in Koshalaya")
+        profs.append(profile_from_job(d))
+    elif a.profile:
+        profs.append(load_profile(a.profile))
+    else:
+        lst = ROOT / "kosha" / "enabled.txt"
+        if lst.exists():
+            profs += [load_profile(x.strip()) for x in lst.read_text(encoding="utf-8").splitlines() if x.strip() and not x.strip().startswith("#")]
+        if kosh.enabled:
+            try:
+                profs += [profile_from_job(d) for d in kosh.query('*[_type == "koshaJob" && status in ["queued", "reading"]]' + JOB_FIELDS) or []]
+            except Exception as e:
+                print(f"(could not list the koshas added in the review website: {' '.join(str(e).split())[:120]})")
+    if not profs:
+        print("nothing to do: no kosha in kosha/enabled.txt and none waiting in the review website.")
         return
-    for n in names:
-        prof = load_profile(n)
-        cmd_read(prof, a)
-        cmd_drafts(prof, a)
+    for prof in profs:
+        try:
+            cmd_read(prof, a)
+            cmd_drafts(prof, a)
+        except SystemExit as e:
+            print(f"{prof['_name']}: {e}")
+        except Exception as e:
+            print(f"{prof['_name']}: stopped ({' '.join(str(e).split())[:200]})")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("cmd", choices=["status", "read", "drafts", "auto"])
-    ap.add_argument("--profile", default="")
+    ap.add_argument("--profile", default="", help="a profile NAME (file in kosha/) or an archive.org / PDF link")
+    ap.add_argument("--job", default="", help="a kosha added in the review website (its slug)")
     ap.add_argument("--first", type=int, default=0)
     ap.add_argument("--last", type=int, default=0)
     ap.add_argument("--max-pages", type=int, default=0)

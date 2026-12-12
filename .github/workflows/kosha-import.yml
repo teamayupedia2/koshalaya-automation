@@ -1,22 +1,26 @@
 name: Kosha import (scanned dictionary -> Koshalaya drafts)
 
 # Reads a scanned kosha (dictionary) page by page with the AI, then writes review drafts into Koshalaya.
-# Books are described by profiles in kosha/<name>.json; the scheduled run does the names listed in kosha/enabled.txt.
-# Progress is cached, so a quota stop just continues next day. Drafts are written once every page of the range is read.
+# Koshas are added in the REVIEW WEBSITE (tab "Add kosha"): that button starts this workflow with the kosha's name (job).
+# The daily schedule continues every unfinished kosha (the ones added on the website and the names in kosha/enabled.txt),
+# so a quota stop just continues next day. Drafts are written once every page of the range is read.
 
 on:
   schedule:
     - cron: "0 10 * * *"       # once a day, a few hours after the free Gemini quota resets
   workflow_dispatch:
     inputs:
+      job:
+        description: "Kosha added in the review website (its short name). Empty = every unfinished kosha"
+        default: ""
       profile:
-        description: "Profile name (file in kosha/ without .json). Empty = every name in enabled.txt"
+        description: "Or a profile NAME from kosha/ (e.g. ashtanga_hridaya_kosha), or a PDF / archive.org link"
         default: ""
       first:
-        description: "First PDF page (empty = pdf_first of the profile)"
+        description: "First PDF page (only for a profile / link)"
         default: ""
       last:
-        description: "Last PDF page (empty = pdf_last of the profile)"
+        description: "Last PDF page (only for a profile / link)"
         default: ""
       max_pages:
         description: "Pages to read in this run (e.g. 5 for a test). Empty = KOSHA_MAX_PAGES_PER_RUN"
@@ -48,6 +52,7 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
       - run: pip install -r requirements.txt
+      - run: mkdir -p .kosha_state
       - uses: actions/cache/restore@v4
         with:
           path: .kosha_state
@@ -55,12 +60,13 @@ jobs:
           restore-keys: kosha-
       - name: Read pages and write drafts
         env:
+          JOB: ${{ inputs.job }}
           PROFILE: ${{ inputs.profile }}
           FIRST: ${{ inputs.first }}
           LAST: ${{ inputs.last }}
           MAXP: ${{ inputs.max_pages }}
           RESTRICTED: ${{ inputs.allow_restricted && '--allow-restricted' || '' }}
-        run: python job/kosha_pages.py auto --profile "$PROFILE" --first "${FIRST:-0}" --last "${LAST:-0}" --max-pages "${MAXP:-0}" $RESTRICTED
+        run: python job/kosha_pages.py auto --job "$JOB" --profile "$PROFILE" --first "${FIRST:-0}" --last "${LAST:-0}" --max-pages "${MAXP:-0}" $RESTRICTED
       - uses: actions/cache/save@v4
         if: always()
         with:
