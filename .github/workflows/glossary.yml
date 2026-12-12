@@ -37,8 +37,8 @@ jobs:
       GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
       KOSHALAYA_TOKEN: ${{ secrets.KOSHALAYA_TOKEN }}
       SAMHITALAY_TOKEN: ${{ secrets.SAMHITALAY_TOKEN }}
-      KOSHALAYA_PROJECT_ID: ${{ vars.KOSHALAYA_PROJECT_ID }}
-      SAMHITALAY_PROJECT_ID: ${{ vars.SAMHITALAY_PROJECT_ID }}
+      KOSHALAYA_PROJECT_ID: ${{ vars.KOSHALAYA_PROJECT_ID || secrets.KOSHALAYA_PROJECT_ID }}
+      SAMHITALAY_PROJECT_ID: ${{ vars.SAMHITALAY_PROJECT_ID || secrets.SAMHITALAY_PROJECT_ID }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
