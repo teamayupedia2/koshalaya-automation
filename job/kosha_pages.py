@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Kosha import: a SCANNED dictionary (kosha) PDF -> the AI reads every page -> review drafts in Koshalaya.
+"""Kosha import: a SCANNED dictionary (kosha) PDF -> the AI reads the pages -> review drafts in Koshalaya, a few pages at a time.
 
-  python job/kosha_pages.py status --profile ashtanga_hridaya_kosha
-  python job/kosha_pages.py read   --profile ashtanga_hridaya_kosha [--first 79 --last 84] [--max-pages 5]
-  python job/kosha_pages.py drafts --profile ashtanga_hridaya_kosha
-  python job/kosha_pages.py auto   [--profile NAME]    read what is left, then (when every page is read) write the drafts.
-                                                       Without --profile: every name listed in kosha/enabled.txt.
+  python job/kosha_pages.py status --profile NAME
+  python job/kosha_pages.py run    --profile NAME [--first 79 --last 84] [--max-pages 5]
+  python job/kosha_pages.py auto   [--job SLUG | --profile NAME]   (no argument: every unfinished kosha)
 
-Profiles: kosha/<name>.json (what the book looks like, abbreviations, PDF link, page range pdf_first / pdf_last).
-A headword Koshalaya already has only GAINS items (kind "add"); nothing is overwritten. Drafts are reviewed on the review website.
+How progress is kept (nothing depends on the GitHub cache):
+  * every kosha has a `koshaJob` document in Koshalaya: `nextPage` = the first page not done yet. A page is read by the AI once, ever.
+  * every KOSHA_CHECKPOINT_PAGES pages (default 20) the drafts of those pages are written to Koshalaya and `nextPage` moves on.
+    A run that is stopped, cancelled, out of quota or timed out loses at most the pages after its last checkpoint.
+  * the last entry of a checkpoint is held back (`carry`, saved in the job document) because it may continue on the next page.
+  * a draft's id contains the headword and the page it starts on, so running a page again never makes a second draft.
+  * pages already read into the GitHub cache by an older run are reused (not read again).
+Profiles: kosha/<name>.json, or a koshaJob made in the review website ("Add kosha"). A headword Koshalaya already has only GAINS items.
 """
 import argparse
 import collections
@@ -34,7 +38,7 @@ SYSTEM = ("You read scanned pages of a printed Sanskrit/Ayurveda kosha (dictiona
 
 
 def load_profile(name):
-    if name.lower().startswith("http"):            # a link instead of a profile name: ad-hoc profile, give --first/--last
+    if name.lower().startswith("http"):            # a link instead of a profile name: ad-hoc profile
         slug = re.sub(r"[^a-z0-9]+", "-", name.lower().rstrip("/").split("/")[-1])[:40].strip("-") or "adhoc"
         return {"_name": name, "id": "adhoc-" + slug, "name": name, "short_name": name, "url": name, "pdf_url": name,
                 "source_status": "verify", "language_abbreviations": {}, "gram_abbreviations": {}, "reference_abbreviations": {}}
@@ -63,8 +67,8 @@ def profile_from_job(d):
             "reference_abbreviations": {a["label"]: a["meaning"] for a in d.get("refAbbr") or [] if a.get("label") and a.get("meaning")}}
 
 
-def report(prof, **fields):
-    """Progress of an app-created kosha, shown in the review website (tab "Add kosha"). Never stops the job."""
+def report(prof, unset=None, **fields):
+    """Progress of a kosha, shown in the review website (tab "Add kosha"). Never stops the job."""
     jid = prof.get("_job")
     if not jid:
         return
@@ -72,14 +76,13 @@ def report(prof, **fields):
     if run:
         fields["lastRunUrl"] = f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{run}"
     fields["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    patch = {"id": jid, "set": fields}
+    if unset:
+        patch["unset"] = unset
     try:
-        kz.koshalaya().mutate([{"patch": {"id": jid, "set": fields}}])
+        kz.koshalaya().mutate([{"patch": patch}])
     except Exception as e:
         print(f"(progress not saved: {' '.join(str(e).split())[:120]})")
-
-
-def pages_read(prof, r):
-    return sum(1 for n in range(r[0], r[1] + 1) if (_out(prof) / f"p{n:04d}.json").exists())
 
 
 def page_prompt(prof):
@@ -100,7 +103,8 @@ def page_prompt(prof):
         "  \"raw\": the complete printed text of the entry exactly as you read it,\n"
         "  \"conf\": high | medium | low\n}\n"
         "Rules: entries in reading order (if the image shows two pages side by side, read the LEFT page first, columns top to bottom); ignore running headers, "
-        "page numbers, footers and 'Digitized by' lines; also ignore title pages, prefaces, contents, abbreviation lists and indexes (they are not dictionary entries); one ENTRY per headword; if the page has no dictionary entries return {\"printed_page\": \"\", \"entries\": []}.")
+        "page numbers, footers and 'Digitized by' lines; also ignore title pages, prefaces, contents, abbreviation lists and indexes (they are not dictionary entries); "
+        "one ENTRY per headword; if the page has no dictionary entries return {\"printed_page\": \"\", \"entries\": []}.")
 
 
 def resolve_url(url):
@@ -146,7 +150,6 @@ def _gate(prof, allow):
 def _range(prof, a):
     first, last = a.first or prof.get("pdf_first"), a.last or prof.get("pdf_last")
     if not first or not last:
-        print(f"{prof['_name']}: set pdf_first and pdf_last in kosha/{prof['_name']}.json (PDF page numbers of the dictionary part), or pass --first/--last.")
         return None
     return int(first), int(last)
 
@@ -155,13 +158,6 @@ def _out(prof):
     d = STATE / prof["id"] / "out"
     d.mkdir(parents=True, exist_ok=True)
     return d
-
-
-def cmd_status(prof, a):
-    r = _range(prof, a)
-    if r:
-        done = sum(1 for n in range(r[0], r[1] + 1) if (_out(prof) / f"p{n:04d}.json").exists())
-        print(f"{prof['_name']}: pages {r[0]}-{r[1]}: {done}/{r[1] - r[0] + 1} read")
 
 
 def _check(obj):
@@ -174,8 +170,6 @@ def ensure_range(prof, a):
     """No first/last page given: read the whole book (the AI skips title page, preface, abbreviation list and index by itself)."""
     if (a.first or prof.get("pdf_first")) and (a.last or prof.get("pdf_last")):
         return
-    if not _gate(prof, a.allow_restricted):
-        return
     import fitz
     pdf = fetch_pdf(prof.get("pdf_url") or prof["url"], TMP / f"{prof['id']}.pdf")
     n = fitz.open(str(pdf)).page_count
@@ -185,65 +179,16 @@ def ensure_range(prof, a):
     report(prof, pdfFirst=int(prof["pdf_first"]), pdfLast=int(prof["pdf_last"]))
 
 
-def cmd_read(prof, a):
-    ensure_range(prof, a)
-    r = _range(prof, a)
-    if r:
-        report(prof, status="reading", message="Reading pages", pagesTotal=r[1] - r[0] + 1, pagesRead=pages_read(prof, r))
-    try:
-        _read_pages(prof, a)
-    except SystemExit as e:
-        report(prof, status="error", message=str(e.code)[:300])
-        raise
-    except Exception as e:
-        report(prof, status="error", message=" ".join(str(e).split())[:300])
-        raise
-    if r:
-        n, total = pages_read(prof, r), r[1] - r[0] + 1
-        report(prof, status="reading", pagesRead=n, message=("Every page is read; writing the drafts" if n >= total else f"{n} of {total} pages read; the next run continues"))
-
-
-def _read_pages(prof, a):
-    if not _gate(prof, a.allow_restricted):
+def ensure_job(prof, r):
+    """Koshas that come from a profile file / link get a koshaJob document too, so their progress is kept in Koshalaya."""
+    if prof.get("_job"):
         return
-    r = _range(prof, a)
-    if not r:
-        return
-    out = _out(prof)
-    todo = [n for n in range(r[0], r[1] + 1) if not (out / f"p{n:04d}.json").exists()]
-    todo = todo[:(a.max_pages or int(os.environ.get("KOSHA_MAX_PAGES_PER_RUN") or 150))]
-    if not todo:
-        print(f"{prof['_name']}: every page is read")
-        return
-    import fitz
-    pdf = fetch_pdf(prof.get("pdf_url") or prof["url"], TMP / f"{prof['id']}.pdf")
-    first_model = kz.E("KOSHA_MODEL") or kz.E("GEMINI_MODEL")
-    chain = [first_model, kz.E("GEMINI_MODEL")] + [m.strip() for m in kz.E("GEMINI_FALLBACK_MODELS").split(",") if m.strip()]
-    pool = ai.Pool(models=chain)
-    doc = fitz.open(str(pdf))
-    prompt, ok = page_prompt(prof), 0
-    for n in todo:
-        if n > len(doc):
-            print(f"page {n} is beyond the end of the PDF ({len(doc)} pages)")
-            break
-        raw = doc[n - 1].get_pixmap(dpi=int(os.environ.get("KOSHA_DPI", "150"))).tobytes("jpeg", jpg_quality=85)
-        try:
-            data = pool.ask(SYSTEM, prompt, image=raw, mime="image/jpeg", validate=_check)
-        except ai.Exhausted as e:
-            if "no working API key" in str(e):
-                print("::error::Google rejected every key in GEMINI_API_KEYS. Replace the secret; see the XX lines above.")
-            print(f"stopped at page {n}: {e} (the next run continues here)")
-            break
-        except RuntimeError as e:
-            print(f"page {n}: {e}; tried again next run")
-            continue
-        data["leaf"] = n
-        tmp = out / f"p{n:04d}.tmp"
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(out / f"p{n:04d}.json")
-        ok += 1
-        print(f"page {n}: {len(data['entries'])} entries", flush=True)
-    print(f"{prof['_name']}: {ok} pages read in this run")
+    jid = f"koshaJob-{prof['id']}"
+    prof["_job"] = jid
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    kz.koshalaya().mutate([{"createIfNotExists": {"_id": jid, "_type": "koshaJob", "slug": prof["id"], "name": prof.get("name") or prof["id"],
+                                                 "url": prof.get("url") or prof.get("pdf_url") or "", "pdfFirst": r[0], "pdfLast": r[1],
+                                                 "status": "queued", "requestedBy": "repository profile", "requestedAt": now, "updatedAt": now}}])
 
 
 def _norm_label(s):
@@ -258,30 +203,15 @@ def _headword(s):
     return (parts[0], parts[1:]) if parts else ("", [])
 
 
-def cmd_drafts(prof, a):
-    if not _gate(prof, a.allow_restricted):
-        return
-    r = _range(prof, a)
-    if not r:
-        return
-    files = [_out(prof) / f"p{n:04d}.json" for n in range(r[0], r[1] + 1)]
-    missing = [f.name for f in files if not f.exists()]
-    if missing and not a.partial:
-        print(f"{prof['_name']}: {len(missing)} pages are not read yet; drafts are written when every page is read (or use --partial).")
-        return
-    lang_map = {_norm_label(k): v for k, v in prof["language_abbreviations"].items()}
-    gram_map = {_norm_label(k): v for k, v in prof["gram_abbreviations"].items()}
-    src_name = prof["short_name"]
-    merged = []
-    for f in files:
-        if not f.exists():
-            continue
-        d = json.loads(f.read_text(encoding="utf-8"))
+def merge_entries(carry, pages):
+    """Page results (+ the held-back last entry of the previous checkpoint) -> entries in book order, continuations joined."""
+    merged = [carry] if carry else []
+    for d in pages:
         page = d.get("printed_page") or f"leaf {d.get('leaf')}"
         for e in d.get("entries") or []:
             if not isinstance(e, dict):
                 continue
-            e = dict(e, _pages=[page])
+            e = dict(e, _pages=[page], _leaf0=d.get("leaf"))
             hw = str(e.get("headword") or "").strip()
             if e.get("continued") and merged and (not hw or kz.nfc(hw) == merged[-1].get("headword")):
                 m = merged[-1]
@@ -292,25 +222,27 @@ def cmd_drafts(prof, a):
                 m["_pages"].append(page)
                 continue
             merged.append(e)
-    groups, bad = collections.OrderedDict(), 0
+    return merged
+
+
+def build_drafts(prof, merged, lk):
+    """Entries -> glossaryDraft documents (new term, or items to ADD to a term Koshalaya has). Returns (docs, stats)."""
+    lang_map = {_norm_label(k): v for k, v in prof["language_abbreviations"].items()}
+    gram_map = {_norm_label(k): v for k, v in prof["gram_abbreviations"].items()}
+    src_name = prof["short_name"]
+    groups, stats = collections.OrderedDict(), collections.Counter()
     for e in merged:
         hw, alts = _headword(e.get("headword"))
         if not hw or len(hw) > 40 or "?" in hw or not re.search(r"[\u0900-\u097F]", hw):
-            bad += 1
+            stats["unusable_headword_skipped"] += 1
             continue
         e["headword"], e["_alts"] = hw, alts
         groups.setdefault(hw, []).append(e)
-    kosh = kz.koshalaya()
-    lk = kz.Lookup(kosh)
-    lk.probe()
-    if not lk.enabled:
-        print("Koshalaya lookup is off (check KOSHALAYA_PROJECT_ID / KOSHALAYA_TOKEN); no drafts written.")
-        return
     heads = list(groups)
     for i in range(0, len(heads), 100):
         lk.lookup(heads[i:i + 100])
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    docs, stats = [], collections.Counter()
+    docs = []
     for hw, items in groups.items():
         hits = lk.hits(hw)
         ids = {h["entryId"] for h in hits}
@@ -358,23 +290,135 @@ def cmd_drafts(prof, a):
         if not (senses or vy or syns or refs):
             stats["empty_skipped"] += 1
             continue
-        doc = {"_id": kz.draft_id(hw, prof["id"]), "_type": kz.DRAFT_TYPE, "kind": "add" if hits else "new", "status": "pending", "lemma": hw,
-               "entry": entry, "timesUsed": 0, "source": src_name, "kosha": prof["id"], "rawText": raws, "createdAt": now}
+        doc = {"_id": kz.draft_id(hw, f"{prof['id']}|{items[0].get('_leaf0')}"), "_type": kz.DRAFT_TYPE, "kind": "add" if hits else "new",
+               "status": "pending", "lemma": hw, "entry": entry, "timesUsed": 0, "source": src_name, "kosha": prof["id"],
+               "rawText": raws, "createdAt": now}
         if hits:
             doc["entryId"] = next(iter(ids))
         docs.append(doc)
         stats[doc["kind"]] += 1
-    outfile = f"kosha_drafts_{prof['id']}.json"
-    Path(outfile).write_text(json.dumps(docs, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"{prof['_name']}: headwords {len(groups)} (unusable {bad}); drafts new {stats['new']}, add-to-existing {stats['add']}, "
-          f"skipped {dict((k, v) for k, v in stats.items() if k.endswith('skipped'))} -> {outfile}")
-    if docs and kosh.tok:
-        kosh.mutate([{"createIfNotExists": d} for d in docs])
-        print(f"{len(docs)} drafts written to Koshalaya (review them on the review website)")
-    elif docs:
-        print("KOSHALAYA_TOKEN is not set: drafts were only saved in the file above.")
-    report(prof, status="drafts_ready" if docs else "error", draftsNew=stats["new"], draftsAdd=stats["add"], headwords=len(groups),
-           message=(f"{len(docs)} drafts are waiting in the Glossary tab" if docs else "No drafts could be made from the pages that were read (check the page range and the book's layout)"))
+    return docs, stats
+
+
+def cmd_run(prof, a):
+    if not _gate(prof, a.allow_restricted):
+        return
+    try:
+        _run(prof, a)
+    except SystemExit as e:
+        report(prof, status="error", message=str(e.code)[:300])
+        raise
+    except Exception as e:
+        report(prof, status="error", message=" ".join(str(e).split())[:300])
+        raise
+
+
+def _run(prof, a):
+    kosh = kz.koshalaya()
+    if not (kosh.enabled and kosh.tok):
+        sys.exit("KOSHALAYA_PROJECT_ID and KOSHALAYA_TOKEN are required: progress and drafts are saved in Koshalaya.")
+    ensure_range(prof, a)
+    r = _range(prof, a)
+    if not r:
+        sys.exit(f"{prof['_name']}: no page range")
+    ensure_job(prof, r)
+    first, last = r
+    total = last - first + 1
+    st = kosh.query('*[_id == $id][0]{nextPage, carry, skippedPages, draftsNew, draftsAdd}', {"id": prof["_job"]}) or {}
+    nxt = max(int(st.get("nextPage") or first), first)
+    if nxt > last:
+        print(f"{prof['_name']}: every page is done")
+        report(prof, status="drafts_ready", pagesRead=total, pagesTotal=total, message="Every page is read. The drafts are in the Glossary tab.")
+        return
+    carry = json.loads(st["carry"]) if st.get("carry") else None
+    skipped = list(st.get("skippedPages") or [])
+    cum_new, cum_add = int(st.get("draftsNew") or 0), int(st.get("draftsAdd") or 0)
+    limit = a.max_pages or int(os.environ.get("KOSHA_MAX_PAGES_PER_RUN") or 150)
+    chunk = max(1, int(os.environ.get("KOSHA_CHECKPOINT_PAGES") or 20))
+    report(prof, status="reading", message="Reading pages", pagesTotal=total, pagesRead=nxt - first)
+    lk = kz.Lookup(kosh)
+    lk.probe()
+    if not lk.enabled:
+        sys.exit("Koshalaya lookup is off (check KOSHALAYA_PROJECT_ID / KOSHALAYA_TOKEN)")
+    out, prompt, lazy = _out(prof), page_prompt(prof), {}
+
+    def ai_page(n):
+        if "pool" not in lazy:
+            import fitz
+            lazy["doc"] = fitz.open(str(fetch_pdf(prof.get("pdf_url") or prof["url"], TMP / f"{prof['id']}.pdf")))
+            chain = [kz.E("KOSHA_MODEL") or kz.E("GEMINI_MODEL")] + [m.strip() for m in kz.E("GEMINI_FALLBACK_MODELS").split(",") if m.strip()]
+            lazy["pool"] = ai.Pool(models=chain)
+        if n > len(lazy["doc"]):
+            raise IndexError(n)
+        raw = lazy["doc"][n - 1].get_pixmap(dpi=int(os.environ.get("KOSHA_DPI", "150"))).tobytes("jpeg", jpg_quality=85)
+        return lazy["pool"].ask(SYSTEM, prompt, image=raw, mime="image/jpeg", validate=_check)
+
+    done_to, ai_used, stopped, run_docs, n = nxt - 1, 0, "", [], nxt
+    while n <= last and not stopped:
+        pages, p = [], n
+        while p <= min(last, n + chunk - 1):
+            f = out / f"p{p:04d}.json"
+            data = None
+            if f.exists():                                   # read by an older run (GitHub cache): reuse
+                try:
+                    data = json.loads(f.read_text(encoding="utf-8"))
+                except ValueError:
+                    data = None
+            if data is None:
+                if ai_used >= limit:
+                    stopped = "page limit of this run"
+                    break
+                ai_used += 1
+                try:
+                    data = ai_page(p)
+                    data["leaf"] = p
+                    tmp = out / f"p{p:04d}.tmp"
+                    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                    tmp.replace(f)
+                    print(f"page {p}: {len(data['entries'])} entries", flush=True)
+                except ai.Exhausted as e:
+                    stopped = f"the AI is out of quota or overloaded ({e})"
+                    break
+                except IndexError:
+                    last, stopped = p - 1, "end of the PDF"
+                    break
+                except RuntimeError as e:
+                    print(f"page {p}: skipped ({e})")
+                    skipped.append(p)
+                    data = {"leaf": p, "entries": []}
+            pages.append(data)
+            done_to, p = p, p + 1
+        if not pages:
+            break
+        finished = done_to >= last
+        merged = merge_entries(carry, pages)
+        carry = merged.pop() if (merged and not finished) else None      # may continue on the next page
+        docs, stats = build_drafts(prof, merged, lk)
+        if docs:
+            kosh.mutate([{"createIfNotExists": d} for d in docs])
+        cum_new, cum_add = cum_new + stats["new"], cum_add + stats["add"]
+        run_docs += docs
+        fields = {"nextPage": done_to + 1, "pagesRead": done_to - first + 1, "pagesTotal": total, "draftsNew": cum_new, "draftsAdd": cum_add,
+                  "skippedPages": skipped, "status": "drafts_ready" if finished else "reading",
+                  "message": ("Every page is read. The drafts are in the Glossary tab." if finished else
+                              f"{done_to - first + 1} of {total} pages read; drafts so far are in the Glossary tab" + (f" (stopped: {stopped})" if stopped else "; the next run continues"))}
+        if carry:
+            fields["carry"] = json.dumps(carry, ensure_ascii=False)
+        report(prof, unset=None if carry else ["carry"], **fields)
+        print(f"checkpoint: pages up to {done_to} done; {len(docs)} drafts written (new {stats['new']}, add {stats['add']}, "
+              f"skipped {dict((k, v) for k, v in stats.items() if k.endswith('skipped'))})", flush=True)
+        n = done_to + 1
+    if stopped and done_to < nxt:
+        report(prof, status="reading", message=f"Stopped before the first page: {stopped}. The next run continues.")
+    if run_docs:
+        Path(f"kosha_drafts_{prof['id']}.json").write_text(json.dumps(run_docs, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"{prof['_name']}: pages {nxt}-{done_to} done in this run ({ai_used} read by the AI){'; stopped: ' + stopped if stopped else ''}")
+
+
+def cmd_status(prof, a):
+    kosh = kz.koshalaya()
+    d = kosh.query('*[_id == $id][0]{status, nextPage, pdfFirst, pdfLast, pagesRead, draftsNew, draftsAdd}', {"id": prof.get("_job") or f"koshaJob-{prof['id']}"}) if kosh.enabled else None
+    print(f"{prof['_name']}: {d or 'not started yet'}")
 
 
 def cmd_auto(a):
@@ -393,16 +437,19 @@ def cmd_auto(a):
             profs += [load_profile(x.strip()) for x in lst.read_text(encoding="utf-8").splitlines() if x.strip() and not x.strip().startswith("#")]
         if kosh.enabled:
             try:
-                profs += [profile_from_job(d) for d in kosh.query('*[_type == "koshaJob" && status in ["queued", "reading"]]' + JOB_FIELDS) or []]
+                profs += [profile_from_job(d) for d in kosh.query('*[_type == "koshaJob" && status in ["queued", "reading", "error"]]' + JOB_FIELDS) or []]
             except Exception as e:
                 print(f"(could not list the koshas added in the review website: {' '.join(str(e).split())[:120]})")
     if not profs:
         print("nothing to do: no kosha in kosha/enabled.txt and none waiting in the review website.")
         return
+    seen = set()
     for prof in profs:
+        if prof["id"] in seen:
+            continue
+        seen.add(prof["id"])
         try:
-            cmd_read(prof, a)
-            cmd_drafts(prof, a)
+            cmd_run(prof, a)
         except SystemExit as e:
             print(f"{prof['_name']}: {e}")
         except Exception as e:
@@ -411,13 +458,12 @@ def cmd_auto(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("cmd", choices=["status", "read", "drafts", "auto"])
+    ap.add_argument("cmd", choices=["status", "run", "auto"])
     ap.add_argument("--profile", default="", help="a profile NAME (file in kosha/) or an archive.org / PDF link")
     ap.add_argument("--job", default="", help="a kosha added in the review website (its slug)")
     ap.add_argument("--first", type=int, default=0)
     ap.add_argument("--last", type=int, default=0)
-    ap.add_argument("--max-pages", type=int, default=0)
-    ap.add_argument("--partial", action="store_true", help="drafts: also when some pages are not read yet")
+    ap.add_argument("--max-pages", type=int, default=0, help="at most this many pages read by the AI in this run")
     ap.add_argument("--allow-restricted", action="store_true")
     a = ap.parse_args()
     if a.cmd == "auto":
@@ -426,7 +472,7 @@ def main():
     if not a.profile:
         sys.exit("--profile NAME is required")
     prof = load_profile(a.profile)
-    {"status": cmd_status, "read": cmd_read, "drafts": cmd_drafts}[a.cmd](prof, a)
+    {"status": cmd_status, "run": cmd_run}[a.cmd](prof, a)
     return 0
 
 

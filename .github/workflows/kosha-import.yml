@@ -41,7 +41,7 @@ jobs:
     env:
       GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
       KOSHALAYA_TOKEN: ${{ secrets.KOSHALAYA_TOKEN }}
-      KOSHALAYA_PROJECT_ID: ${{ vars.KOSHALAYA_PROJECT_ID || secrets.KOSHALAYA_PROJECT_ID }}
+      KOSHALAYA_PROJECT_ID: ${{ vars.KOSHALAYA_PROJECT_ID }}
       KOSHA_STATE: ${{ github.workspace }}/.kosha_state
       KOSHA_TMP: ${{ github.workspace }}/.kosha_tmp
     steps:
