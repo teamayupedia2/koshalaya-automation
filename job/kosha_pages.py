@@ -54,7 +54,7 @@ def load_profile(name):
 
 
 JOB_FIELDS = ('{_id, name, slug, url, workCode, credit, layout, pdfFirst, pdfLast, status, '
-              '"langAbbr": langAbbr[]{label, lang}, "refAbbr": refAbbr[]{label, meaning}}')
+              '"langAbbr": langAbbr[]{label, lang}, "refAbbr": refAbbr[]{label, meaning}, "gramAbbr": gramAbbr[]{label, pos, linga}}')
 
 
 def profile_from_job(d):
@@ -63,7 +63,7 @@ def profile_from_job(d):
             "url": d["url"], "pdf_url": d["url"], "work_code": d.get("workCode") or "", "credit": d.get("credit") or "",
             "layout": d.get("layout") or "", "pdf_first": d.get("pdfFirst"), "pdf_last": d.get("pdfLast"), "source_status": "verify",
             "language_abbreviations": {a["label"]: a["lang"] for a in d.get("langAbbr") or [] if a.get("label") and a.get("lang")},
-            "gram_abbreviations": {},
+            "gram_abbreviations": {a["label"]: {k: a[k] for k in ("pos", "linga") if a.get(k)} for a in d.get("gramAbbr") or [] if a.get("label")},
             "reference_abbreviations": {a["label"]: a["meaning"] for a in d.get("refAbbr") or [] if a.get("label") and a.get("meaning")}}
 
 
@@ -186,10 +186,15 @@ def ensure_job(prof, r):
     jid = f"koshaJob-{prof['id']}"
     prof["_job"] = jid
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    kz.koshalaya().mutate([{"createIfNotExists": {"_id": jid, "_type": "koshaJob", "slug": prof["id"], "name": prof.get("name") or prof["id"],
-                                                 "url": prof.get("url") or prof.get("pdf_url") or "", "pdfFirst": r[0], "pdfLast": r[1],
-                                                 "status": "queued", "requestedBy": "repository profile", "requestedAt": now, "updatedAt": now}}])
-
+    keep = {"layout": prof.get("layout") or "", "workCode": prof.get("work_code") or "", "credit": prof.get("credit") or "",
+            "langAbbr": [{"label": k, "lang": v} for k, v in prof["language_abbreviations"].items()],
+            "refAbbr": [{"label": k, "meaning": v} for k, v in prof["reference_abbreviations"].items()],
+            "gramAbbr": [dict({"label": k}, **{x: y for x, y in v.items() if x in ("pos", "linga")}) for k, v in prof["gram_abbreviations"].items()]}
+    kz.koshalaya().mutate([
+        {"createIfNotExists": {"_id": jid, "_type": "koshaJob", "slug": prof["id"], "name": prof.get("name") or prof["id"],
+                               "url": prof.get("url") or prof.get("pdf_url") or "", "pdfFirst": r[0], "pdfLast": r[1],
+                               "status": "queued", "requestedBy": "repository profile", "requestedAt": now, "updatedAt": now}},
+        {"patch": {"id": jid, "set": keep}}])   # also refreshes the abbreviations when the profile file is edited
 
 def _norm_label(s):
     return re.sub(r"[\s.\-\u2013\u2014:]+", "", str(s or "")).strip()
@@ -404,6 +409,11 @@ def _run(prof, a):
                               f"{done_to - first + 1} of {total} pages read; drafts so far are in the Glossary tab" + (f" (stopped: {stopped})" if stopped else "; the next run continues"))}
         if carry:
             fields["carry"] = json.dumps(carry, ensure_ascii=False)
+        cur = kosh.query('*[_id == $id][0].status', {"id": prof["_job"]})
+        if cur == "stopped":                                  # stopped on the website: keep the progress, end the run
+            fields["status"] = "stopped"
+            fields["message"] = f"Stopped after page {done_to}; progress and drafts so far are kept. Press Read more now to continue."
+            stopped = "stopped by a reviewer"
         report(prof, unset=None if carry else ["carry"], **fields)
         print(f"checkpoint: pages up to {done_to} done; {len(docs)} drafts written (new {stats['new']}, add {stats['add']}, "
               f"skipped {dict((k, v) for k, v in stats.items() if k.endswith('skipped'))})", flush=True)
@@ -419,6 +429,13 @@ def cmd_status(prof, a):
     kosh = kz.koshalaya()
     d = kosh.query('*[_id == $id][0]{status, nextPage, pdfFirst, pdfLast, pagesRead, draftsNew, draftsAdd}', {"id": prof.get("_job") or f"koshaJob-{prof['id']}"}) if kosh.enabled else None
     print(f"{prof['_name']}: {d or 'not started yet'}")
+
+
+def book_key(prof):
+    """Same book = same archive.org item (or the same link)."""
+    u = str(prof.get("url") or prof.get("pdf_url") or "")
+    m = re.search(r"archive\.org/(?:details|download)/([^/?#]+)", u)
+    return "book:" + (m.group(1) if m else u.rstrip("/").lower())
 
 
 def cmd_auto(a):
@@ -445,9 +462,11 @@ def cmd_auto(a):
         return
     seen = set()
     for prof in profs:
-        if prof["id"] in seen:
+        key = book_key(prof)
+        if prof["id"] in seen or key in seen:
+            print(f"{prof['_name']}: skipped, the same book is already handled by another entry")
             continue
-        seen.add(prof["id"])
+        seen.update({prof["id"], key})
         try:
             cmd_run(prof, a)
         except SystemExit as e:
