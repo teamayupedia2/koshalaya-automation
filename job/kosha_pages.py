@@ -346,7 +346,7 @@ def _run(prof, a):
         if "pool" not in lazy:
             import fitz
             lazy["doc"] = fitz.open(str(fetch_pdf(prof.get("pdf_url") or prof["url"], TMP / f"{prof['id']}.pdf")))
-            chain = [kz.E("KOSHA_MODEL") or kz.E("GEMINI_MODEL")] + [m.strip() for m in kz.E("GEMINI_FALLBACK_MODELS").split(",") if m.strip()]
+            chain = [kz.E("KOSHA_MODEL") or kz.E("GEMINI_MODEL")] + [m.strip() for m in (kz.E("KOSHA_FALLBACK_MODELS") or kz.E("GEMINI_FALLBACK_MODELS")).split(",") if m.strip()]
             lazy["pool"] = ai.Pool(models=chain)
         if n > len(lazy["doc"]):
             raise IndexError(n)
