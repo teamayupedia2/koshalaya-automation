@@ -103,9 +103,11 @@ def page_prompt(prof, main_head=""):
         "  \"subject\": the subject label printed after the grammar abbreviation (like शारीर०, रोगलक्षण०, वनस्पति०, स्थानविशेषः), or \"\",\n"
         "  \"gram\": grammatical abbreviation printed right after the headword (e.g. gender), as printed, or \"\",\n"
         "  \"refs\": [references into the base text, each as printed, e.g. \"सू. ६\" (abbreviation + chapter/verse numbers)],\n"
-        "  \"explanation\": the Sanskrit explanation / quotation text of the entry, as printed, or \"\",\n"
+        "  \"explanations\": [{\"author\": the authority this passage is attributed to, in Devanagari as printed (like वैजयन्ती, हेमाद्रि, चन्द्रनन्दन; usually written "
+        "'इति X' after the passage), or \"\" for the book's own wording; \"text\": the passage exactly as printed, without the 'इति X' ending}]  "
+        "(one item per authority, in printed order),\n"
         "  \"synonyms\": [Sanskrit synonyms that are listed as synonyms],\n"
-        "  \"glosses\": [{\"label\": language label exactly as printed, \"lang\": best guess among mr, gu, hi, en, bn, ta, te, kn, ml, la or \"\" if unsure, "
+        "  \"glosses\": [{\"label\": language label exactly as printed, \"lang\": the ISO 639 code of the language, lowercase, 2 or 3 letters, for ANY language (e.g. mr, gu, hi, en, bn, ta, te, kn, ml, si for Sinhala, pi for Pali, la for Latin names): work it out from the label and the script, \"\" only if truly unsure, "
         "\"words\": [the meanings]}]   (Latin botanical / zoological names in Latin script -> lang la; other Latin-script words -> lang en),\n"
         "  \"continued\": true if the entry starts at the top of the page as the continuation of an entry of the previous page (headword may then be \"\"), else false,\n"
         "  \"raw\": the complete printed text of the entry exactly as you read it,\n"
@@ -286,7 +288,7 @@ def merge_entries(carry, pages):
             if e.get("continued") and merged and (not hw or kz.nfc(hw) == merged[-1].get("headword")):
                 m = merged[-1]
                 m["explanation"] = (str(m.get("explanation") or "") + " " + str(e.get("explanation") or "")).strip()
-                for k in ("refs", "synonyms", "glosses"):
+                for k in ("refs", "synonyms", "glosses", "explanations"):
                     m[k] = (m.get(k) or []) + (e.get(k) or [])
                 m["raw"] = (str(m.get("raw") or "") + "\n" + str(e.get("raw") or "")).strip()
                 m["_pages"].append(page)
@@ -321,6 +323,7 @@ def build_drafts(prof, merged, lk):
             stats["ambiguous_homonym_skipped"] += 1
             continue
         senses, vy, syns, refs, trs, raws, alts = [], [], [], [], {}, [], []
+        unplaced = []
         pos = linga = ""
         for e in items:
             page = ", ".join(dict.fromkeys(e["_pages"]))
@@ -333,7 +336,7 @@ def build_drafts(prof, merged, lk):
             for gl in e.get("glosses") or []:
                 if not isinstance(gl, dict):
                     continue
-                lang = str(gl.get("lang") or "").strip().lower() or lang_map.get(_norm_label(gl.get("label")), "") or default_lang
+                lang = lang_code(gl.get("lang")) or lang_code(lang_map.get(_norm_label(gl.get("label")), "")) or default_lang
                 texts = gl.get("words")
                 texts = [texts] if isinstance(texts, str) else (texts if isinstance(texts, list) else [])
                 texts = [" ".join(str(w).split()) for w in texts if str(w).strip()]
@@ -341,7 +344,10 @@ def build_drafts(prof, merged, lk):
                 for x in defs:
                     dvy.append({"text": x[:3000], "author": prof.get("credit", ""), "source": f"{src} ({kz.LANG_NAMES.get(lang, lang or 'translation')} definition)"})
                 words = kz.strlist([x for x in texts if x not in defs], maxn=10, maxlen=120)
-                if not words or (lang not in kz.LANG_NAMES and lang not in ("la", "sa")):
+                if not words:
+                    continue
+                if not lang:
+                    unplaced.append(f"{gl.get('label') or '?'}: {', '.join(words)}")
                     continue
                 tr.setdefault(lang, [])
                 tr[lang] += [w for w in words if w not in tr[lang]]
@@ -350,9 +356,14 @@ def build_drafts(prof, merged, lk):
                 for lg, ws in tr.items():
                     trs.setdefault(lg, [])
                     trs[lg] += [w for w in ws if w not in trs[lg]]
-            ex = " ".join(str(e.get("explanation") or "").split())
-            if ex:
-                vy.append({"text": ex[:3000], "author": prof.get("credit", ""), "source": src})
+            exs = [(" ".join(str(x.get("text") or "").split()), " ".join(str(x.get("author") or "").split()))
+                   for x in (e.get("explanations") or []) if isinstance(x, dict)]
+            exs = [(t, au) for t, au in exs if t]
+            if not exs:                                      # a page read before 'explanations' existed
+                ex = " ".join(str(e.get("explanation") or "").split())
+                exs = [(ex, "")] if ex else []
+            for t, au in exs:
+                vy.append({"text": t[:3000], "author": au[:80] or prof.get("credit", ""), "source": src})
             for x in dvy:
                 if x not in vy:
                     vy.append(x)
@@ -366,6 +377,8 @@ def build_drafts(prof, merged, lk):
         if not hits:
             entry.update({"pos": pos, "linga": linga, "translations": trs, "alt_spellings": alts,
                           "note": f"Imported from {src_name} (page images read automatically). Verify against the printed book."})
+        if unplaced:
+            entry["note"] = (str(entry.get("note") or "") + " Meanings whose language was not recognised: " + "; ".join(unplaced)).strip()
         entry = {k: v for k, v in entry.items() if v not in ("", [], {})}
         if not (senses or vy or syns or refs):
             stats["empty_skipped"] += 1
@@ -475,6 +488,22 @@ def cmd_rebuild(a):
     kosh.mutate([{"createIfNotExists": x} for x in docs])
     report(prof, draftsNew=stats["new"], draftsAdd=stats["add"], message=f"Drafts rebuilt from {len(pages)} saved pages ({len(docs)} drafts)")
     print(f"{prof['_name']}: {len(docs)} drafts rebuilt from {len(pages)} saved pages {dict(stats)}")
+
+
+LANG_CODE = re.compile(r"^[a-z]{2,3}$")
+LANG_BY_NAME = {n.lower(): c for c, n in kz.LANG_NAMES.items()}
+LANG_BY_NAME.update({"sinhala": "si", "sinhalese": "si", "sanskrit": "sa", "latin": "la", "pali": "pi", "prakrit": "pra", "urdu": "ur", "assamese": "as",
+                     "sindhi": "sd", "tibetan": "bo", "persian": "fa", "arabic": "ar", "kashmiri": "ks", "konkani": "kok", "burmese": "my", "thai": "th",
+                     "german": "de", "french": "fr", "sin": "si", "tam": "ta", "mal": "ml", "ben": "bn", "hin": "hi", "mar": "mr", "guj": "gu", "tel": "te",
+                     "kan": "kn", "eng": "en", "san": "sa", "lat": "la"})
+
+
+def lang_code(s):
+    """Any language: 'Sinhala' / 'sin' / 'si-LK' -> 'si'. Empty when it is not a code."""
+    t = str(s or "").strip().lower().replace("_", "-")
+    t = LANG_BY_NAME.get(t, t).split("-")[0]
+    t = LANG_BY_NAME.get(t, t)
+    return t if LANG_CODE.match(t) else ""
 
 
 def cmd_run(prof, a):

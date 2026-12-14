@@ -6,7 +6,7 @@ import {useEffect, useState} from 'react'
 // Data: GET /api/list, POST /api/decide  (functions/api/[[path]].js)
 const POS = ['noun', 'pronoun', 'adjective', 'numeral', 'verb', 'participle', 'indeclinable', 'upasarga', 'nipata', 'dhatu', 'compound', 'prefix', 'suffix', 'other']
 const LINGA = ['', 'masculine', 'feminine', 'neuter', 'any']
-const LANG = {en: 'English', hi: 'Hindi', mr: 'Marathi', gu: 'Gujarati', ta: 'Tamil', te: 'Telugu', kn: 'Kannada', ml: 'Malayalam', bn: 'Bengali', la: 'Latin', sa: 'Sanskrit'}
+const LANG = {en: 'English', hi: 'Hindi', mr: 'Marathi', gu: 'Gujarati', ta: 'Tamil', te: 'Telugu', kn: 'Kannada', ml: 'Malayalam', bn: 'Bengali', la: 'Latin', sa: 'Sanskrit', si: 'Sinhala', pi: 'Pali', pa: 'Punjabi', or: 'Odia', ne: 'Nepali', ur: 'Urdu', as: 'Assamese', sd: 'Sindhi', bo: 'Tibetan', fa: 'Persian', ar: 'Arabic', de: 'German', fr: 'French'}
 const TABS = [['pending', 'To review'], ['approved', 'Approved'], ['rejected', 'Rejected'], ['exported', 'Exported']]
 
 const join = (a) => (Array.isArray(a) ? a.join(', ') : '')
@@ -19,13 +19,15 @@ function Draft({d, status, onDone, api, post}) {
   const langs = [...new Set([...Object.keys(e.translations || {}), 'en', 'hi', 'mr'])]
   const [tr, setTr] = useState(Object.fromEntries(langs.map((k) => [k, join((e.translations || {})[k])])))
   const [busy, setBusy] = useState(false)
+  const [nl, setNl] = useState('')
+  const [vy, setVy] = useState((e.vyakhya || []).map((v) => ({text: v.text || '', author: v.author || '', source: v.source || ''})))
   const [err, setErr] = useState('')
   const [raw, setRaw] = useState(false)
   const decide = async (action) => {
     setBusy(true); setErr('')
     try {
       const entry = action === 'approve' && status === 'pending'
-        ? {pos, linga, translations: Object.fromEntries(Object.entries(tr).map(([k, v]) => [k, split(v)]).filter(([, v]) => v.length))} : undefined
+        ? {pos, linga, vyakhya: vy, translations: Object.fromEntries(Object.entries(tr).map(([k, v]) => [k, split(v)]).filter(([, v]) => v.length))} : undefined
       await post('/api/decide', {id: d._id, action, entry})
       onDone(d._id)
     } catch (x) { setErr(x.message); setBusy(false) }
@@ -50,7 +52,19 @@ function Draft({d, status, onDone, api, post}) {
       ))}
       {(e.dhatu || []).length > 0 && <div><small><b>Dhatu</b> {e.dhatu.map((x) => `${x.root}${x.gana ? ` (${x.gana})` : ''}`).join(', ')}</small></div>}
       {e.vyutpatti && <div><small><b>Vyutpatti</b> {e.vyutpatti}</small></div>}
-      {(e.vyakhya || []).map((v, i) => <div key={i}><small><b>Explanation</b> {v.text}</small></div>)}
+      {editable ? (
+        <div>
+          {vy.map((v, i) => (
+            <div key={i} style={{margin: '6px 0'}}>
+              <small><b>Explanation {i + 1}</b></small>{' '}
+              <input style={{width: '30%'}} value={v.author} onChange={(x) => setVy(vy.map((y, j) => (j === i ? {...y, author: x.target.value} : y)))} placeholder="who says it (e.g. हेमाद्रि)" />{' '}
+              <button type="button" className="alt" onClick={() => setVy(vy.filter((_, j) => j !== i))}>remove</button>
+              <textarea rows={3} style={{width: '95%', display: 'block'}} value={v.text} onChange={(x) => setVy(vy.map((y, j) => (j === i ? {...y, text: x.target.value} : y)))} />
+            </div>
+          ))}
+          <button type="button" className="alt" onClick={() => setVy([...vy, {text: '', author: '', source: ''}])}>+ add explanation</button>
+        </div>
+      ) : (e.vyakhya || []).map((v, i) => <div key={i}><small><b>Explanation</b> {v.author ? `[${v.author}] ` : ''}{v.text}</small></div>)}
       {(e.synonyms || []).length > 0 && <div><small><b>Synonyms</b> {e.synonyms.map((s) => s.word).join(', ')}</small></div>}
       {(e.references || []).length > 0 && <div><small><b>References</b> {e.references.map((r) => `${r.work || ''} ${r.citation || ''}`).join('; ')}</small></div>}
       {e.note && <div><small><i>{e.note}</i></small></div>}
@@ -59,10 +73,14 @@ function Draft({d, status, onDone, api, post}) {
           {raw && d.rawText.map((r, i) => <div key={i}><small>p. {r.page}: {r.text}</small></div>)}</div>
       )}
       <div style={{margin: '8px 0'}}>
-        {editable && langs.map((k) => (
+        {editable && Object.keys(tr).map((k) => (
           <div key={k}><small>{LANG[k] || k}</small>{' '}
             <input style={{width: '70%'}} value={tr[k] ?? ''} onChange={(x) => setTr({...tr, [k]: x.target.value})} placeholder="meanings, comma separated" /></div>
         ))}
+        {editable && (
+          <div><input style={{width: 150}} value={nl} onChange={(x) => setNl(x.target.value)} placeholder="+ language code, e.g. si" />{' '}
+            <button type="button" className="alt" onClick={() => { const c = nl.trim().toLowerCase(); if (/^[a-z]{2,3}$/.test(c) && !(c in tr)) setTr({...tr, [c]: ''}); setNl('') }}>add language</button></div>
+        )}
       </div>
       {err && <div className="tag-no">{err}</div>}
       <div>
