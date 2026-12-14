@@ -1,0 +1,66 @@
+name: Kosha fix (list / rename / reset / rebuild / download pages)
+
+# Run it by hand: Actions > "Kosha fix" > Run workflow. With "match" empty it only lists the koshas (name, link, status, drafts, saved pages).
+
+on:
+  workflow_dispatch:
+    inputs:
+      match:
+        description: "Part of the kosha's link or name that picks it, e.g. ayurvediya. Empty = only list"
+        default: ""
+      name:
+        description: "New name (optional)"
+        default: ""
+      layout:
+        description: "New 'How one entry looks' text (optional)"
+        default: ""
+      range:
+        description: "Read only these PDF pages, e.g. 18-27 (a test), or: all. Empty = leave as it is"
+        default: ""
+      reset:
+        description: "Delete its unreviewed drafts and start reading again (pages already in the cache are reused). It must be Stopped first"
+        type: boolean
+        default: false
+      reread:
+        description: "Like reset, but every page is read again by the AI (after changing instructions / layout text)"
+        type: boolean
+        default: false
+      rebuild:
+        description: "Rebuild its drafts from the saved pages (no AI, no quota)"
+        type: boolean
+        default: false
+      export:
+        description: "Make a download (artifact) with all saved pages of this kosha"
+        type: boolean
+        default: false
+
+concurrency:
+  group: koshalaya-ai
+  cancel-in-progress: false
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    env:
+      KOSHALAYA_TOKEN: ${{ secrets.KOSHALAYA_TOKEN }}
+      KOSHALAYA_PROJECT_ID: ${{ vars.KOSHALAYA_PROJECT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: List / rename / reset / rebuild / export
+        env:
+          MATCH: ${{ inputs.match }}
+          NAME: ${{ inputs.name }}
+          LAYOUT: ${{ inputs.layout }}
+          RANGE: ${{ inputs.range }}
+          FLAGS: ${{ inputs.reset && '--reset' || '' }} ${{ inputs.reread && '--reread' || '' }} ${{ inputs.rebuild && '--rebuild' || '' }} ${{ inputs.export && '--export' || '' }}
+        run: python kosha_fix.py --match "$MATCH" --name "$NAME" --layout "$LAYOUT" --range "$RANGE" $FLAGS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kosha-pages
+          path: kosha_pages_*.json
+          if-no-files-found: ignore

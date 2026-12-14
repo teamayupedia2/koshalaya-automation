@@ -35,6 +35,7 @@ function Draft({d, status, onDone, api, post}) {
     <div className="card">
       <div><b style={{fontSize: '1.3em'}}>{d.lemma}</b> <small>{d.lemmaRoman}</small>{' '}
         <small>{d.kind === 'add' ? '· adds to an existing term' : '· new term'}{d.timesUsed ? ` · used ${d.timesUsed}×` : ''}{d.source && d.source !== 'auto-draft' ? ` · ${d.source}` : ''}</small></div>
+      {(d.printed || d.subject || d.subOf) && <div><small className="muted">printed: <b>{d.printed || ''}</b>{d.subOf ? ` · under ${d.subOf}` : ''}{d.subject ? ` · ${d.subject}` : ''}</small></div>}
       {(d.contexts || []).map((c, i) => <div key={i}><small>{c.cite}: {c.text}</small></div>)}
       <div style={{margin: '8px 0'}}>
         {editable ? (

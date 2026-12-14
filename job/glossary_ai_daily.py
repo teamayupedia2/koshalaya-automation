@@ -249,7 +249,7 @@ def run_status(a):
 
 def run_export(a):
     kosh = kz.koshalaya()
-    rows = kosh.query('*[_type == "glossaryDraft" && status == "approved"] | order(lemma asc){_id, kind, lemma, entryId, entry, reviewedBy, reviewedAt}') or []
+    rows = kosh.query('*[_type == "glossaryDraft" && status == "approved" && hidden != true] | order(lemma asc){_id, kind, lemma, entryId, entry, reviewedBy, reviewedAt}') or []
     patches = []
     for r in rows:
         merge = kz.merge_from(r.get("entry"), r.get("kind") or "new", r.get("reviewedBy") or "", (r.get("reviewedAt") or "")[:10])

@@ -53,7 +53,7 @@ def load_profile(name):
     return p
 
 
-JOB_FIELDS = ('{_id, name, slug, url, workCode, credit, layout, pdfFirst, pdfLast, status, '
+JOB_FIELDS = ('{_id, name, slug, url, workCode, credit, layout, cacheTag, pdfFirst, pdfLast, status, '
               '"langAbbr": langAbbr[]{label, lang}, "refAbbr": refAbbr[]{label, meaning}, "gramAbbr": gramAbbr[]{label, pos, linga}}')
 
 
@@ -61,7 +61,7 @@ def profile_from_job(d):
     """A `koshaJob` document (made by the review website's "Add kosha" tab) -> the same profile dict as a kosha/<name>.json file."""
     return {"_name": d["slug"], "_job": d["_id"], "id": d["slug"], "name": d["name"], "short_name": d["name"],
             "url": d["url"], "pdf_url": d["url"], "work_code": d.get("workCode") or "", "credit": d.get("credit") or "",
-            "layout": d.get("layout") or "", "pdf_first": d.get("pdfFirst"), "pdf_last": d.get("pdfLast"), "source_status": "verify",
+            "layout": d.get("layout") or "", "cache_tag": d.get("cacheTag") or "", "pdf_first": d.get("pdfFirst"), "pdf_last": d.get("pdfLast"), "source_status": "verify",
             "language_abbreviations": {a["label"]: a["lang"] for a in d.get("langAbbr") or [] if a.get("label") and a.get("lang")},
             "gram_abbreviations": {a["label"]: {k: a[k] for k in ("pos", "linga") if a.get(k)} for a in d.get("gramAbbr") or [] if a.get("label")},
             "reference_abbreviations": {a["label"]: a["meaning"] for a in d.get("refAbbr") or [] if a.get("label") and a.get("meaning")}}
@@ -85,14 +85,22 @@ def report(prof, unset=None, **fields):
         print(f"(progress not saved: {' '.join(str(e).split())[:120]})")
 
 
-def page_prompt(prof):
+def page_prompt(prof, main_head=""):
     ctx = {"book": prof.get("name"), "layout": prof.get("layout", ""), "language_abbreviations": prof["language_abbreviations"],
-           "gram_abbreviations": list(prof["gram_abbreviations"].keys()), "reference_abbreviations": prof["reference_abbreviations"]}
+           "gram_abbreviations": list(prof["gram_abbreviations"].keys()), "reference_abbreviations": prof["reference_abbreviations"],
+           "main_headword_at_top_of_page": main_head}
     return (
         "Transcribe the dictionary entries on this page.\n\nABOUT THE BOOK:\n" + json.dumps(ctx, ensure_ascii=False, indent=1) + "\n\n"
         "OUTPUT: ONE JSON object {\"printed_page\": \"<page number(s) printed on the page, as printed, or ''>\", \"entries\": [ENTRY, ...]}.\n"
         "ENTRY = {\n"
-        "  \"headword\": the bold word that starts the entry, in Devanagari, without the trailing danda or numbering,\n"
+        "  \"printed\": the headword EXACTLY as printed, with any leading dash and any parentheses (a leading dash means: the main headword above is repeated here),\n"
+        "  \"sub\": true if the printed headword starts with a dash (a compound / sub-entry of the main headword), else false,\n"
+        "  \"main_headword\": the MAIN headword this entry hangs under (a normal entry: its own headword; a dash entry: the main headword above it; "
+        "main_headword_at_top_of_page in ABOUT THE BOOK is the one in force when this page starts), brackets removed,\n"
+        "  \"headword\": the COMPLETE word in Devanagari, no trailing danda or numbering. For a dash entry join main headword + printed part into ONE word "
+        "(main अङ्गुलि + printed –दाह gives अङ्गुलिदाह). Letters printed in parentheses belong to the word: write them without the brackets,\n"
+        "  \"variants\": [other forms, e.g. the word without the parenthesised part],\n"
+        "  \"subject\": the subject label printed after the grammar abbreviation (like शारीर०, रोगलक्षण०, वनस्पति०, स्थानविशेषः), or \"\",\n"
         "  \"gram\": grammatical abbreviation printed right after the headword (e.g. gender), as printed, or \"\",\n"
         "  \"refs\": [references into the base text, each as printed, e.g. \"सू. ६\" (abbreviation + chapter/verse numbers)],\n"
         "  \"explanation\": the Sanskrit explanation / quotation text of the entry, as printed, or \"\",\n"
@@ -102,7 +110,11 @@ def page_prompt(prof):
         "  \"continued\": true if the entry starts at the top of the page as the continuation of an entry of the previous page (headword may then be \"\"), else false,\n"
         "  \"raw\": the complete printed text of the entry exactly as you read it,\n"
         "  \"conf\": high | medium | low\n}\n"
-        "Rules: entries in reading order (if the image shows two pages side by side, read the LEFT page first, columns top to bottom); ignore running headers, "
+        "Rules: entries in reading order (if the image shows two pages side by side, read the LEFT page first; inside a page read the whole LEFT column "
+        "top to bottom, then the whole RIGHT column); ignore running headers, "
+        "the footer line (book abbreviation + page number, like 'आ. को. ३'), "
+        "and treat text printed after the Sanskrit explanation WITHOUT a language label as a meaning in the book's translation language (see layout): put it in glosses with label \"\" "
+        "and that language code, a short definition may be ONE item of words; "
         "page numbers, footers and 'Digitized by' lines; also ignore title pages, prefaces, contents, abbreviation lists and indexes (they are not dictionary entries); "
         "one ENTRY per headword; if the page has no dictionary entries return {\"printed_page\": \"\", \"entries\": []}.")
 
@@ -155,7 +167,7 @@ def _range(prof, a):
 
 
 def _out(prof):
-    d = STATE / prof["id"] / "out"
+    d = STATE / prof["id"] / ("out-" + prof["cache_tag"] if prof.get("cache_tag") else "out")
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -208,6 +220,59 @@ def _headword(s):
     return (parts[0], parts[1:]) if parts else ("", [])
 
 
+GRAM_TOKENS = {"पु": "m", "पुं": "m", "स्त्री": "f", "न": "n", "नपुं": "n", "वि": "adj", "त्रि": "adj", "अव्य": "ind",
+               "क्रि": "verb", "धा": "dhatu", "सर्व": "pron"}
+GRAM_RE = re.compile("|".join(sorted(GRAM_TOKENS, key=len, reverse=True)))
+LINGA_OF = {"m": "masculine", "f": "feminine", "n": "neuter"}
+POS_OF = {"adj": "adjective", "ind": "indeclinable", "verb": "verb", "dhatu": "dhatu", "pron": "pronoun"}
+
+
+def gram_info(label, gram_map):
+    """Printed grammar abbreviation (पु. / स्त्री. / न. / वि. / पु.न. ...) -> {pos, linga}. The book's own table (gram_map, normalised keys) wins."""
+    k = _norm_label(re.sub(r"[,;/]", "", str(label or "")))
+    if not k:
+        return None
+    if k in gram_map:
+        return gram_map[k]
+    toks = GRAM_RE.findall(k)
+    if not toks or "".join(toks) != k:
+        return None
+    kinds = [GRAM_TOKENS[t] for t in toks]
+    for x in kinds:
+        if x in POS_OF:
+            return {"pos": POS_OF[x], "linga": "any"} if x == "adj" else {"pos": POS_OF[x]}
+    sexes = list(dict.fromkeys(x for x in kinds if x in LINGA_OF))
+    if not sexes:
+        return None
+    return {"pos": "noun", "linga": LINGA_OF[sexes[0]] if len(sexes) == 1 else "any"}
+
+
+def guess_default_lang(layout):
+    """\"... then the meaning in Marathi\" in the layout text -> mr (only when exactly one language is named)."""
+    t = str(layout or "").lower()
+    found = [c for c, n in kz.LANG_NAMES.items() if n.lower() in t]
+    return found[0] if len(found) == 1 else ""
+
+
+def _headword2(e):
+    """The AI's complete headword (dash + main word joined) -> (headword, alternative spellings). Brackets: (अन्यतो) वात -> अन्यतोवात, alt वात."""
+    t = kz.nfc(e.get("headword"))
+    alts = [kz.nfc(v) for v in (e.get("variants") or []) if isinstance(v, str)]
+    if "(" in t or ")" in t:
+        without = re.sub(r"\s+", "", re.sub(r"\([^)]*\)", "", t))
+        t = re.sub(r"\s+", "", re.sub(r"[()]", "", t))
+        alts.append(without)
+    hw, more = _headword(t)
+    return hw, [a for a in dict.fromkeys(more + alts) if a and a != hw and not a.startswith(("-", "\u2013", "\u2014"))]
+
+
+def _track_main(lazy, data):
+    """Remember the main headword in force at the end of a page (the next page's first dash entries hang under it)."""
+    for e in (data.get("entries") or []):
+        if isinstance(e, dict) and isinstance(e.get("main_headword"), str) and e["main_headword"].strip():
+            lazy["main"] = kz.nfc(e["main_headword"])
+
+
 def merge_entries(carry, pages):
     """Page results (+ the held-back last entry of the previous checkpoint) -> entries in book order, continuations joined."""
     merged = [carry] if carry else []
@@ -235,9 +300,10 @@ def build_drafts(prof, merged, lk):
     lang_map = {_norm_label(k): v for k, v in prof["language_abbreviations"].items()}
     gram_map = {_norm_label(k): v for k, v in prof["gram_abbreviations"].items()}
     src_name = prof["short_name"]
+    default_lang = guess_default_lang(prof.get("layout"))
     groups, stats = collections.OrderedDict(), collections.Counter()
     for e in merged:
-        hw, alts = _headword(e.get("headword"))
+        hw, alts = _headword2(e)
         if not hw or len(hw) > 40 or "?" in hw or not re.search(r"[\u0900-\u097F]", hw):
             stats["unusable_headword_skipped"] += 1
             continue
@@ -260,15 +326,21 @@ def build_drafts(prof, merged, lk):
             page = ", ".join(dict.fromkeys(e["_pages"]))
             src = f"{src_name}, p. {page}"
             alts += [x for x in e["_alts"] if x not in alts]
-            g = gram_map.get(_norm_label(e.get("gram")))
+            g = gram_info(e.get("gram"), gram_map)
             if g and not pos:
                 pos, linga = g.get("pos", ""), g.get("linga", "")
-            tr = {}
+            tr, dvy = {}, []
             for gl in e.get("glosses") or []:
                 if not isinstance(gl, dict):
                     continue
-                lang = str(gl.get("lang") or "").strip().lower() or lang_map.get(_norm_label(gl.get("label")), "")
-                words = kz.strlist(gl.get("words"), maxn=10, maxlen=120)
+                lang = str(gl.get("lang") or "").strip().lower() or lang_map.get(_norm_label(gl.get("label")), "") or default_lang
+                texts = gl.get("words")
+                texts = [texts] if isinstance(texts, str) else (texts if isinstance(texts, list) else [])
+                texts = [" ".join(str(w).split()) for w in texts if str(w).strip()]
+                defs = [x for x in texts if len(x.split()) > DEF_WORDS]
+                for x in defs:
+                    dvy.append({"text": x[:3000], "author": prof.get("credit", ""), "source": f"{src} ({kz.LANG_NAMES.get(lang, lang or 'translation')} definition)"})
+                words = kz.strlist([x for x in texts if x not in defs], maxn=10, maxlen=120)
                 if not words or (lang not in kz.LANG_NAMES and lang not in ("la", "sa")):
                     continue
                 tr.setdefault(lang, [])
@@ -281,6 +353,9 @@ def build_drafts(prof, merged, lk):
             ex = " ".join(str(e.get("explanation") or "").split())
             if ex:
                 vy.append({"text": ex[:3000], "author": prof.get("credit", ""), "source": src})
+            for x in dvy:
+                if x not in vy:
+                    vy.append(x)
             for s in kz.strlist(e.get("synonyms"), maxn=20, maxlen=60):
                 syns.append({"word": kz.nfc(s), "source": src, "citation": f"p. {page}"})
             for rf in kz.strlist(e.get("refs"), maxn=20, maxlen=60):
@@ -297,12 +372,109 @@ def build_drafts(prof, merged, lk):
             continue
         doc = {"_id": kz.draft_id(hw, f"{prof['id']}|{items[0].get('_leaf0')}"), "_type": kz.DRAFT_TYPE, "kind": "add" if hits else "new",
                "status": "pending", "lemma": hw, "entry": entry, "timesUsed": 0, "source": src_name, "kosha": prof["id"],
-               "rawText": raws, "createdAt": now}
+               "rawText": raws, "createdAt": now, "printed": kz.nfc(items[0].get("printed"))[:80], "subject": kz.nfc(items[0].get("subject"))[:60],
+               "subOf": kz.nfc(items[0].get("main_headword"))[:60] if items[0].get("sub") else ""}
         if hits:
             doc["entryId"] = next(iter(ids))
         docs.append(doc)
         stats[doc["kind"]] += 1
     return docs, stats
+
+
+DEF_WORDS = int(os.environ.get("KOSHA_DEFINITION_WORDS") or 4)      # a printed meaning longer than this many words is a definition
+DASHES = "\u2013\u2014-"
+
+
+def _plain(s):
+    return re.sub(r"\s+", "", re.sub(r"[()]", "", kz.nfc(s)))
+
+
+def upgrade_entries(pages, main0=""):
+    """Pages read before the fields sub / main_headword existed: find the dash entries from the printed text (a line starting with a dash
+    hangs under the main headword above it). Returns (main headword at the end, whether anything changed)."""
+    main, changed = main0, False
+    for d in pages:
+        for e in d.get("entries") or []:
+            if not isinstance(e, dict):
+                continue
+            if "sub" in e or "main_headword" in e:
+                if isinstance(e.get("main_headword"), str) and e["main_headword"].strip():
+                    main = kz.nfc(e["main_headword"])
+                continue
+            hw = kz.nfc(e.get("headword"))
+            if e.get("continued") and not hw:
+                continue
+            raw = str(e.get("raw") or "").lstrip()
+            sub = bool(raw and raw[0] in DASHES) or bool(hw and hw[0] in DASHES)
+            tail = hw.lstrip(DASHES + " ")
+            e["sub"], e["printed"] = sub, ("\u2013" if sub else "") + tail
+            if sub and main and tail:
+                if not _plain(tail).startswith(_plain(main)):
+                    e["headword"] = _plain(main) + tail
+                e["main_headword"] = main
+            else:
+                e["headword"] = tail
+                main = _headword2({"headword": tail})[0] or main
+                e["main_headword"] = main
+            changed = True
+    return main, changed
+
+
+def store_pages(kosh, prof, pages):
+    """Keep the AI's reading of every page in Koshalaya (koshaPage), so it never has to be paid for twice and can be downloaded."""
+    docs = []
+    for d in pages:
+        if isinstance(d, dict) and d.get("leaf"):
+            docs.append({"_id": f"koshaPage-{prof['id']}-{int(d['leaf']):04d}", "_type": "koshaPage", "kosha": prof["id"], "leaf": int(d["leaf"]),
+                         "printedPage": str(d.get("printed_page") or "")[:40], "data": json.dumps(d, ensure_ascii=False)})
+    if docs:
+        try:
+            kosh.mutate([{"createOrReplace": x} for x in docs])
+        except Exception as e:
+            print(f"(pages not saved: {' '.join(str(e).split())[:150]})")
+
+
+def load_pages(kosh, slug):
+    pages, cur = [], 0
+    while True:
+        rows = kosh.query('*[_type == "koshaPage" && kosha == $k && leaf > $c] | order(leaf asc)[0...100]{leaf, data}', {"k": slug, "c": cur}) or []
+        if not rows:
+            return pages
+        for r in rows:
+            try:
+                d = json.loads(r["data"])
+                d.setdefault("leaf", r["leaf"])
+                pages.append(d)
+            except ValueError:
+                pass
+        cur = rows[-1]["leaf"]
+
+
+def cmd_rebuild(a):
+    """Drafts of a kosha rebuilt from its saved pages (no PDF, no AI). Drafts you already approved / rejected / exported stay as they are."""
+    if not a.job:
+        sys.exit("rebuild needs --job SLUG")
+    kosh = kz.koshalaya()
+    d = kosh.query('*[_type == "koshaJob" && slug == $s][0]' + JOB_FIELDS, {"s": a.job})
+    if not d:
+        sys.exit(f"kosha job {a.job} not found in Koshalaya")
+    prof = profile_from_job(d)
+    pages = load_pages(kosh, prof["id"])
+    if not pages:
+        sys.exit("no saved pages for this kosha yet (they are saved while it is read)")
+    upgrade_entries(pages, "")
+    lk = kz.Lookup(kosh)
+    lk.probe()
+    if not lk.enabled:
+        sys.exit("Koshalaya lookup is off (check KOSHALAYA_PROJECT_ID / KOSHALAYA_TOKEN)")
+    docs, stats = build_drafts(prof, merge_entries(None, pages), lk)
+    if kosh.query('*[_id == $id][0].hidden', {"id": d["_id"]}):
+        for x in docs:
+            x["hidden"] = True
+    kosh.mutate([{"delete": {"query": '*[_type == "glossaryDraft" && kosha == $k && status == "pending"]', "params": {"k": prof["id"]}}}])
+    kosh.mutate([{"createIfNotExists": x} for x in docs])
+    report(prof, draftsNew=stats["new"], draftsAdd=stats["add"], message=f"Drafts rebuilt from {len(pages)} saved pages ({len(docs)} drafts)")
+    print(f"{prof['_name']}: {len(docs)} drafts rebuilt from {len(pages)} saved pages {dict(stats)}")
 
 
 def cmd_run(prof, a):
@@ -329,7 +501,7 @@ def _run(prof, a):
     ensure_job(prof, r)
     first, last = r
     total = last - first + 1
-    st = kosh.query('*[_id == $id][0]{nextPage, carry, skippedPages, draftsNew, draftsAdd}', {"id": prof["_job"]}) or {}
+    st = kosh.query('*[_id == $id][0]{nextPage, carry, skippedPages, draftsNew, draftsAdd, mainHead}', {"id": prof["_job"]}) or {}
     nxt = max(int(st.get("nextPage") or first), first)
     if nxt > last:
         print(f"{prof['_name']}: every page is done")
@@ -345,7 +517,7 @@ def _run(prof, a):
     lk.probe()
     if not lk.enabled:
         sys.exit("Koshalaya lookup is off (check KOSHALAYA_PROJECT_ID / KOSHALAYA_TOKEN)")
-    out, prompt, lazy = _out(prof), page_prompt(prof), {}
+    out, prompt, lazy = _out(prof), page_prompt(prof), {"main": st.get("mainHead") or ""}
 
     def ai_page(n):
         if "pool" not in lazy:
@@ -356,10 +528,11 @@ def _run(prof, a):
         if n > len(lazy["doc"]):
             raise IndexError(n)
         raw = lazy["doc"][n - 1].get_pixmap(dpi=int(os.environ.get("KOSHA_DPI", "150"))).tobytes("jpeg", jpg_quality=85)
-        return lazy["pool"].ask(SYSTEM, prompt, image=raw, mime="image/jpeg", validate=_check)
+        return lazy["pool"].ask(SYSTEM, page_prompt(prof, lazy.get("main", "")), image=raw, mime="image/jpeg", validate=_check)
 
     done_to, ai_used, stopped, run_docs, n = nxt - 1, 0, "", [], nxt
     while n <= last and not stopped:
+        main0 = lazy.get("main", "")
         pages, p = [], n
         while p <= min(last, n + chunk - 1):
             f = out / f"p{p:04d}.json"
@@ -391,15 +564,23 @@ def _run(prof, a):
                     print(f"page {p}: skipped ({e})")
                     skipped.append(p)
                     data = {"leaf": p, "entries": []}
+            _track_main(lazy, data)
             pages.append(data)
             done_to, p = p, p + 1
         if not pages:
             break
         finished = done_to >= last
+        _m, _ch = upgrade_entries(pages, main0)
+        if _ch:
+            lazy["main"] = _m
         merged = merge_entries(carry, pages)
         carry = merged.pop() if (merged and not finished) else None      # may continue on the next page
         docs, stats = build_drafts(prof, merged, lk)
+        store_pages(kosh, prof, pages)
         if docs:
+            if kosh.query('*[_id == $id][0].hidden', {"id": prof["_job"]}):   # drafts of this kosha are hidden on the website
+                for d in docs:
+                    d["hidden"] = True
             kosh.mutate([{"createIfNotExists": d} for d in docs])
         cum_new, cum_add = cum_new + stats["new"], cum_add + stats["add"]
         run_docs += docs
@@ -407,6 +588,7 @@ def _run(prof, a):
                   "skippedPages": skipped, "status": "drafts_ready" if finished else "reading",
                   "message": ("Every page is read. The drafts are in the Glossary tab." if finished else
                               f"{done_to - first + 1} of {total} pages read; drafts so far are in the Glossary tab" + (f" (stopped: {stopped})" if stopped else "; the next run continues"))}
+        fields["mainHead"] = lazy.get("main", "")
         if carry:
             fields["carry"] = json.dumps(carry, ensure_ascii=False)
         cur = kosh.query('*[_id == $id][0].status', {"id": prof["_job"]})
@@ -477,7 +659,7 @@ def cmd_auto(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("cmd", choices=["status", "run", "auto"])
+    ap.add_argument("cmd", choices=["status", "run", "auto", "rebuild"])
     ap.add_argument("--profile", default="", help="a profile NAME (file in kosha/) or an archive.org / PDF link")
     ap.add_argument("--job", default="", help="a kosha added in the review website (its slug)")
     ap.add_argument("--first", type=int, default=0)
@@ -485,6 +667,9 @@ def main():
     ap.add_argument("--max-pages", type=int, default=0, help="at most this many pages read by the AI in this run")
     ap.add_argument("--allow-restricted", action="store_true")
     a = ap.parse_args()
+    if a.cmd == "rebuild":
+        cmd_rebuild(a)
+        return 0
     if a.cmd == "auto":
         cmd_auto(a)
         return 0
