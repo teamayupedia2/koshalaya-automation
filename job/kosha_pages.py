@@ -449,26 +449,68 @@ def upgrade_entries(pages, main0=""):
     return main, changed
 
 
+CHUNK = 25          # pages per koshaPageChunk document: 1,779 pages = 72 documents instead of 1,779
+
+
 def store_pages(kosh, prof, pages):
-    """Keep the AI's reading of every page in Koshalaya (koshaPage), so it never has to be paid for twice and can be downloaded."""
-    docs = []
+    """Keep the AI's reading of every page in Koshalaya, PACKED: CHUNK pages in one document (type koshaPageChunk)."""
+    by = {}
     for d in pages:
         if isinstance(d, dict) and d.get("leaf"):
-            docs.append({"_id": f"koshaPage-{prof['id']}-{int(d['leaf']):04d}", "_type": "koshaPage", "kosha": prof["id"], "leaf": int(d["leaf"]),
-                         "printedPage": str(d.get("printed_page") or "")[:40], "data": json.dumps(d, ensure_ascii=False)})
-    if docs:
+            by.setdefault((int(d["leaf"]) - 1) // CHUNK, {})[int(d["leaf"])] = d
+    for c, new in sorted(by.items()):
+        _id = f"koshaPageChunk-{prof['id']}-{c:04d}"
         try:
-            kosh.mutate([{"createOrReplace": x} for x in docs])
+            row = kosh.query('*[_id == $id][0].data', {"id": _id})
+            cur = {int(p["leaf"]): p for p in json.loads(row)} if row else {}
+            cur.update(new)
+            leaves = sorted(cur)
+            kosh.mutate([{"createOrReplace": {"_id": _id, "_type": "koshaPageChunk", "kosha": prof["id"], "first": leaves[0], "last": leaves[-1],
+                                              "count": len(leaves), "data": json.dumps([cur[k] for k in leaves], ensure_ascii=False)}}])
         except Exception as e:
-            print(f"(pages not saved: {' '.join(str(e).split())[:150]})")
+            print(f"(pages {min(new)}-{max(new)} not saved: {' '.join(str(e).split())[:150]})")
 
 
 def load_pages(kosh, slug):
-    pages, cur = [], 0
+    """All saved pages of a kosha, in page order (packed chunks, plus old one-page koshaPage documents if any are left)."""
+    got, cur = {}, 0
     while True:
         rows = kosh.query('*[_type == "koshaPage" && kosha == $k && leaf > $c] | order(leaf asc)[0...100]{leaf, data}', {"k": slug, "c": cur}) or []
         if not rows:
-            return pages
+            break
+        for r in rows:
+            try:
+                d = json.loads(r["data"])
+                d.setdefault("leaf", r["leaf"])
+                got[int(d["leaf"])] = d
+            except ValueError:
+                pass
+        cur = rows[-1]["leaf"]
+    cur = 0
+    while True:
+        rows = kosh.query('*[_type == "koshaPageChunk" && kosha == $k && first > $c] | order(first asc)[0...10]{first, data}', {"k": slug, "c": cur}) or []
+        if not rows:
+            break
+        for r in rows:
+            try:
+                for d in json.loads(r["data"]):
+                    got[int(d["leaf"])] = d
+            except (ValueError, KeyError, TypeError):
+                pass
+        cur = rows[-1]["first"]
+    return [got[k] for k in sorted(got)]
+
+
+def pack_old_pages(kosh, prof):
+    """Old one-page-per-document koshaPage docs -> packed chunks, then delete the old ones (frees documents). Returns how many were packed."""
+    n = kosh.query('count(*[_type == "koshaPage" && kosha == $k])', {"k": prof["id"]}) or 0
+    if not n:
+        return 0
+    pages, cur = [], 0
+    while True:
+        rows = kosh.query('*[_type == "koshaPage" && kosha == $k && leaf > $c] | order(leaf asc)[0...100]{leaf, data}', {"k": prof["id"], "c": cur}) or []
+        if not rows:
+            break
         for r in rows:
             try:
                 d = json.loads(r["data"])
@@ -477,6 +519,45 @@ def load_pages(kosh, slug):
             except ValueError:
                 pass
         cur = rows[-1]["leaf"]
+    store_pages(kosh, prof, pages)
+    if len(load_pages_chunks_only(kosh, prof["id"])) >= len(pages):        # only delete the old documents when the packed copy is complete
+        kosh.mutate([{"delete": {"query": '*[_type == "koshaPage" && kosha == $k]', "params": {"k": prof["id"]}}}])
+        print(f"{len(pages)} one-page documents packed into chunks and deleted ({n} documents freed, {-(-len(pages) // CHUNK)} used)")
+    else:
+        print("(packing the old page documents was incomplete: the old ones are kept)")
+    return len(pages)
+
+
+def load_pages_chunks_only(kosh, slug):
+    got, cur = {}, 0
+    while True:
+        rows = kosh.query('*[_type == "koshaPageChunk" && kosha == $k && first > $c] | order(first asc)[0...10]{first, data}', {"k": slug, "c": cur}) or []
+        if not rows:
+            return got
+        for r in rows:
+            try:
+                for d in json.loads(r["data"]):
+                    got[int(d["leaf"])] = d
+            except (ValueError, KeyError, TypeError):
+                pass
+        cur = rows[-1]["first"]
+
+
+def import_cached_pages(kosh, prof):
+    """Pages read by an older run exist only as files in the GitHub cache (.kosha_state/<slug>/out*/pNNNN.json): pack them into Koshalaya."""
+    out, pages = _out(prof), []
+    for f in sorted(out.glob("p[0-9][0-9][0-9][0-9].json")):
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        if isinstance(d, dict) and isinstance(d.get("entries"), list):
+            d.setdefault("leaf", int(f.stem[1:]))
+            pages.append(d)
+    if pages:
+        store_pages(kosh, prof, pages)
+    print(f"{len(pages)} pages found in the cache folder {out}" + (f" and saved in {-(-len(pages) // CHUNK)} packed documents" if pages else ""))
+    return len(pages)
 
 
 def cmd_rebuild(a):
@@ -488,9 +569,13 @@ def cmd_rebuild(a):
     if not d:
         sys.exit(f"kosha job {a.job} not found in Koshalaya")
     prof = profile_from_job(d)
+    pack_old_pages(kosh, prof)                      # frees the old one-page documents
+    import_cached_pages(kosh, prof)                 # pages an older run kept only in the GitHub cache
     pages = load_pages(kosh, prof["id"])
     if not pages:
-        sys.exit("no saved pages for this kosha yet (they are saved while it is read)")
+        sys.exit("no saved pages and no cached pages for this kosha. The pages it read earlier are gone (the GitHub cache expired). "
+                 "Run 'Kosha fix' with reread for this kosha, then 'Kosha import': the AI reads the pages again and they are saved (packed) this time.")
+    print(f"{len(pages)} saved pages (pages {pages[0].get('leaf')}-{pages[-1].get('leaf')})")
     upgrade_entries(pages, "")
     lk = kz.Lookup(kosh)
     lk.probe()

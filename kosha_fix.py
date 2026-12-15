@@ -83,7 +83,7 @@ def main():
         unset += ["nextPage", "carry", "mainHead", "skippedPages", "pagesRead", "draftsNew", "draftsAdd", "hidden", "hiddenBy", "hiddenAt"]
         sets.update({"status": "queued", "message": "Reset: it will be read again from the first page"})
         if a.reread:
-            k.mutate([{"delete": {"query": '*[_type == "koshaPage" && kosha == $k]', "params": {"k": slug}}}])
+            k.mutate([{"delete": {"query": '*[(_type == "koshaPage" || _type == "koshaPageChunk") && kosha == $k]', "params": {"k": slug}}}])
             sets["cacheTag"] = "s" + str(int(time.time()))
             print("saved pages deleted, every page will be read again by the AI")
         print("unreviewed drafts deleted, progress reset")
@@ -92,13 +92,19 @@ def main():
         if unset:
             patch["unset"] = list(dict.fromkeys(unset))
         k.mutate([{"patch": patch}])
+    failed = False
     if a.rebuild:
-        subprocess.check_call([sys.executable, str(Path(__file__).resolve().parent / "job" / "kosha_pages.py"), "rebuild", "--job", slug])
+        rc = subprocess.call([sys.executable, str(Path(__file__).resolve().parent / "job" / "kosha_pages.py"), "rebuild", "--job", slug])
+        if rc:
+            failed = True
+            print("\nREBUILD FAILED (read the message just above). The drafts were not changed.")
     if a.export:
         from kosha_pages import load_pages
         pages = load_pages(k, slug)
         Path(f"kosha_pages_{slug}.json").write_text(json.dumps({"kosha": old, "slug": slug, "url": j.get("url"), "pages": pages}, ensure_ascii=False, indent=1), encoding="utf-8")
         print(f"{len(pages)} saved pages written to kosha_pages_{slug}.json")
+    if failed:
+        sys.exit(1)
     print("done")
 
 

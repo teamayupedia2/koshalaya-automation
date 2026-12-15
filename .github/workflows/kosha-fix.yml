@@ -44,12 +44,20 @@ jobs:
     env:
       KOSHALAYA_TOKEN: ${{ secrets.KOSHALAYA_TOKEN }}
       KOSHALAYA_PROJECT_ID: ${{ vars.KOSHALAYA_PROJECT_ID }}
+      KOSHA_STATE: ${{ github.workspace }}/.kosha_state
+      KOSHA_TMP: ${{ github.workspace }}/.kosha_tmp
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
+      - run: mkdir -p .kosha_state
+      - uses: actions/cache/restore@v4          # pages an older import run read are only in this cache
+        with:
+          path: .kosha_state
+          key: kosha-fix-${{ github.run_id }}
+          restore-keys: kosha-
       - name: List / rename / reset / rebuild / export
         env:
           MATCH: ${{ inputs.match }}
