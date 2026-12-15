@@ -1,0 +1,47 @@
+name: Review agent (checks glossary drafts before a person does)
+
+# Reads the pending glossary drafts, checks each against the printed text it came from and writes its opinion into the draft
+# (the review website shows it). Mode "shadow" only writes opinions. "auto" may also approve the clear cases and reject exact
+# duplicates and empty junk, but only after it has agreed with your reviewers often enough (see REVIEW-AGENT.md).
+# Settings: job/settings.env (REVIEW_AGENT_*). Secrets: GEMINI_API_KEYS, KOSHALAYA_TOKEN (Editor rights).
+
+on:
+  schedule:
+    - cron: "20 4 * * *"       # UTC (India = +5:30): 09:50 IST. Delete a line to run less often.
+    - cron: "20 16 * * *"      # 21:50 IST
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "What to run: settings = REVIEW_AGENT_MODE from job/settings.env"
+        type: choice
+        options: [settings, shadow, auto, stats, reset]
+        default: settings
+      limit:
+        description: "At most this many drafts in this run (empty = REVIEW_AGENT_MAX_PER_RUN)"
+        default: ""
+
+concurrency:
+  group: koshalaya-ai          # one AI job at a time, so they never compete for the same API quota
+  cancel-in-progress: false
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
+      KOSHALAYA_TOKEN: ${{ secrets.KOSHALAYA_TOKEN }}
+      KOSHALAYA_PROJECT_ID: ${{ vars.KOSHALAYA_PROJECT_ID || secrets.KOSHALAYA_PROJECT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Offline tests
+        run: python tests/test_review_agent.py
+      - name: Review agent
+        env:
+          MODE: ${{ inputs.mode || 'settings' }}
+          LIMIT: ${{ inputs.limit }}
+        run: python job/review_agent.py --mode "$MODE" --limit "${LIMIT:-0}"

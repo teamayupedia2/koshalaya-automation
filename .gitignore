@@ -10,3 +10,4 @@ work/
 glossary_patch_*.json
 kosha_drafts_*.json
 *.pdf
+.apply-backup/
