@@ -249,7 +249,8 @@ def run_status(a):
 
 def run_export(a):
     kosh = kz.koshalaya()
-    rows = kosh.query('*[_type == "glossaryDraft" && status == "approved" && hidden != true] | order(lemma asc){_id, kind, lemma, entryId, entry, reviewedBy, reviewedAt}') or []
+    k = (getattr(a, "kosha", "") or "").strip()      # only the drafts of ONE book (its slug, see the Add kosha tab / Glossary filter)
+    rows = kosh.query('*[_type == "glossaryDraft" && status == "approved" && hidden != true%s] | order(lemma asc){_id, kind, lemma, entryId, entry, reviewedBy, reviewedAt}' % (' && kosha == $k' if k else ''), {"k": k} if k else {}) or []
     patches = []
     for r in rows:
         merge = kz.merge_from(r.get("entry"), r.get("kind") or "new", r.get("reviewedBy") or "", (r.get("reviewedAt") or "")[:10])
@@ -277,6 +278,7 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="draft: at most this many lemmas in this run")
     ap.add_argument("--out", default="", help="export: file name")
     ap.add_argument("--mark-exported", action="store_true", help="export: mark the exported drafts as exported")
+    ap.add_argument("--kosha", default="", help="export: only the approved drafts of this book (kosha slug)")
     a = ap.parse_args()
     if a.mode in ("auto", "relink"):
         run_relink(a)

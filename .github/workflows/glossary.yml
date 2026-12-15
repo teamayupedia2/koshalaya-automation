@@ -20,6 +20,9 @@ on:
       limit:
         description: "draft: at most this many lemmas in this run (empty = GLOSS_MAX_LEMMAS_PER_RUN)"
         default: ""
+      kosha:
+        description: "export: only this book (its kosha slug, e.g. the one shown in the Glossary filter); empty = all approved drafts"
+        default: ""
       mark_exported:
         description: "export: mark the exported drafts as exported (tick this after you applied the patch)"
         type: boolean
@@ -50,7 +53,8 @@ jobs:
           MODE: ${{ inputs.mode || 'auto' }}
           LIMIT: ${{ inputs.limit }}
           MARK: ${{ inputs.mark_exported && '--mark-exported' || '' }}
-        run: python job/glossary_ai_daily.py --mode "$MODE" --limit "${LIMIT:-0}" $MARK
+          KOSHA: ${{ inputs.kosha }}
+        run: python job/glossary_ai_daily.py --mode "$MODE" --limit "${LIMIT:-0}" --kosha "${KOSHA}" $MARK
       - name: Keep the patch file
         if: ${{ inputs.mode == 'export' }}
         uses: actions/upload-artifact@v4
