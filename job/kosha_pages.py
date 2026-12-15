@@ -402,6 +402,17 @@ def _plain(s):
     return re.sub(r"\s+", "", re.sub(r"[()]", "", kz.nfc(s)))
 
 
+def _lead_dash(s):
+    """True if the text starts with a dash, also behind a bracket / spaces:  '–राजि', '(-गुप्ता)', ' - दाह'."""
+    t = re.sub(r"^[\s(\[]+", "", kz.nfc(s))
+    return bool(t) and t[0] in DASHES
+
+
+def _strip_dash(s):
+    t = re.sub(r"^[\s(\[]*[\u2013\u2014\-]+\s*", "", kz.nfc(s))
+    return re.sub(r"[\s)\]]+$", "", t).strip()
+
+
 def upgrade_entries(pages, main0=""):
     """Pages read before the fields sub / main_headword existed: find the dash entries from the printed text (a line starting with a dash
     hangs under the main headword above it). Returns (main headword at the end, whether anything changed)."""
@@ -417,14 +428,19 @@ def upgrade_entries(pages, main0=""):
             hw = kz.nfc(e.get("headword"))
             if e.get("continued") and not hw:
                 continue
-            raw = str(e.get("raw") or "").lstrip()
-            sub = bool(raw and raw[0] in DASHES) or bool(hw and hw[0] in DASHES)
-            tail = hw.lstrip(DASHES + " ")
+            sub = _lead_dash(e.get("raw")) or _lead_dash(hw) or _lead_dash(e.get("printed"))
+            tail = _strip_dash(hw) if _lead_dash(hw) else hw
             e["sub"], e["printed"] = sub, ("\u2013" if sub else "") + tail
-            if sub and main and tail:
-                if not _plain(tail).startswith(_plain(main)):
-                    e["headword"] = _plain(main) + tail
-                e["main_headword"] = main
+            if sub:
+                if main and tail:
+                    if not _plain(tail).startswith(_plain(main)):
+                        e["headword"] = _plain(main) + _plain(tail)
+                    else:
+                        e["headword"] = tail
+                    e["main_headword"] = main
+                else:
+                    e["headword"] = ""          # a dash entry whose main headword is not known: skipped, not made a wrong word
+                    e["main_headword"] = main
             else:
                 e["headword"] = tail
                 main = _headword2({"headword": tail})[0] or main
