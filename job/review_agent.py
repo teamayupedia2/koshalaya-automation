@@ -73,7 +73,8 @@ Answer with this JSON:
   "fixed": null | {{"pos": "...", "linga": "masculine|feminine|neuter|any|''", "translations": {{"en": ["..."], "hi": ["..."], "mr": ["..."]}}}}}}
 ok = the draft is right as written. fix = it is nearly right and `fixed` is the corrected entry (only from the printed text).
 reject = the printed text is not about this word, or the draft is unusable. check = you cannot tell; a person must look.
-Meanings are short lists (at most 6 per language, each at most 90 characters). Use only these languages: {langs}."""
+Meanings are short lists (at most 6 per language, each at most 90 characters). Use only these languages: {langs}.
+If the part of speech is a noun and the gender is "(none)", also give `fixed.linga` (masculine, feminine, neuter or any) when the printed grammar mark (पु. / स्त्री. / न. / त्रि.) shows it, or when the ending of the word makes it certain; otherwise leave linga empty. Never guess."""
 
 
 def now_iso():
@@ -199,12 +200,13 @@ def validate_answer(o):
     if isinstance(f, dict):
         tr = {k: kz.strlist(v, maxn=6, maxlen=90) for k, v in (f.get("translations") or {}).items() if LANG_RE.match(str(k))}
         tr = {k: v for k, v in tr.items() if v}
-        if tr:
-            fixed = {"translations": tr}
-            if f.get("pos") in kz.POS:
-                fixed["pos"] = f["pos"]
-            if f.get("linga") in kz.LINGA + [""]:
-                fixed["linga"] = f["linga"]
+        extra = {}
+        if f.get("pos") in kz.POS:
+            extra["pos"] = f["pos"]
+        if f.get("linga") in kz.LINGA + [""]:
+            extra["linga"] = f["linga"]
+        if tr or extra.get("linga"):                         # a gender-only fix is a real fix too
+            fixed = dict({"translations": tr}, **extra)
     return {"verdict": o["verdict"], "confidence": conf, "reasons": reasons, "evidence": squash(o.get("evidence"))[:200], "fixed": fixed}
 
 
@@ -254,9 +256,13 @@ def judge(d, junk, flags, ans, cfg, xref=None):
         reasons = ["checks failed: " + ", ".join(flags)]
     elif ans:
         v, conf, reasons, fixed = ans["verdict"], ans["confidence"], list(ans["reasons"]), ans.get("fixed")
+        if fixed and not fixed.get("translations"):          # gender-only fix: keep the meanings the draft already has
+            fixed = dict(fixed, translations=meanings_of(d.get("entry")))
         if v == "ok" and fixed:                              # an "ok" with a different entry is a fix
-            same = {k: [x.lower() for x in vals] for k, vals in fixed["translations"].items()} == {k: [x.lower() for x in vals] for k, vals in meanings_of(d.get("entry")).items()}
-            v, fixed = ("ok", None) if same else ("fix", fixed)
+            e0 = d.get("entry") or {}
+            same_tr = {k: [x.lower() for x in vals] for k, vals in fixed["translations"].items()} == {k: [x.lower() for x in vals] for k, vals in meanings_of(e0).items()}
+            same_meta = fixed.get("linga") in (None, e0.get("linga") or "") and fixed.get("pos") in (None, e0.get("pos"))
+            v, fixed = ("ok", None) if (same_tr and same_meta) else ("fix", fixed)
         if v == "fix" and not fixed:
             v = "check"
         if v == "reject" and conf < cfg["min_conf"]:
@@ -381,9 +387,20 @@ def write(kosh, d, rec, action, model, mode):
 
 
 # ------------------------------------------------------------------ the run
+def switched_off(kosh):
+    """True while a reviewer has paused the agent on the website (document glossAgentSwitch). Never raises."""
+    try:
+        return kosh.query('*[_id == "glossAgentSwitch"][0].paused') is True
+    except Exception:
+        return False
+
+
 def run(kosh, pool, cfg, mode, limit, lic=None, log=log):
     lic = lic if lic is not None else licences()
     cfg = dict(cfg, mode=mode)
+    if switched_off(kosh):
+        log("review agent: paused on the website (Glossary tab); nothing is checked in this run")
+        return {"checked": 0}
     batch = pending_batch(kosh, limit or cfg["max_per_run"])
     if not batch:
         log("review agent: nothing new to check")
@@ -398,7 +415,10 @@ def run(kosh, pool, cfg, mode, limit, lic=None, log=log):
     xref = known_meanings(kosh, refs)
     model = (cfg["models"] or [E("GEMINI_MODEL", "gemini")])[0]
     stats = {"checked": 0, "ok": 0, "fix": 0, "reject": 0, "check": 0, "approved": 0, "rejected": 0, "audit": 0, "failed": 0}
-    for d in batch:
+    for i, d in enumerate(batch):
+        if i and i % 10 == 0 and switched_off(kosh):
+            log("review agent: paused on the website; the rest waits")
+            break
         fp = fingerprint(d)
         same = [x for x in sib.get(d["lemma"], []) if x["_id"] != d["_id"] and fingerprint(x) == fp and x.get("status") in ("pending", "approved", "exported")]
         keeper = next((x for x in same if x.get("status") in ("approved", "exported")), None)

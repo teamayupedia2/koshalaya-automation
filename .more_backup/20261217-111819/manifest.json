@@ -1,0 +1,6 @@
+{
+ "files": [
+  "job/kosha_pages.py",
+  ".github/workflows/kosha-import.yml"
+ ]
+}

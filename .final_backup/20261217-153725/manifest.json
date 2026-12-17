@@ -1,0 +1,6 @@
+{
+ "files": [
+  "job/kosha_pages.py",
+  "job/review_agent.py"
+ ]
+}

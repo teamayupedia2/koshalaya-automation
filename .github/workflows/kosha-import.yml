@@ -42,6 +42,8 @@ jobs:
       GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
       KOSHALAYA_TOKEN: ${{ secrets.KOSHALAYA_TOKEN }}
       KOSHALAYA_PROJECT_ID: ${{ vars.KOSHALAYA_PROJECT_ID }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       KOSHA_STATE: ${{ github.workspace }}/.kosha_state
       KOSHA_TMP: ${{ github.workspace }}/.kosha_tmp
     steps:

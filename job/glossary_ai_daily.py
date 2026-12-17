@@ -153,6 +153,12 @@ def make_validator(want, langs):
 
 def run_draft(a):
     kosh = kz.koshalaya()
+    try:
+        if kosh.query('*[_id == "glossDailySwitch"][0].paused') is True:
+            log("glossary drafts: paused on the website (Glossary tab); nothing is drafted in this run")
+            return
+    except Exception:
+        pass
     langs = [x.strip() for x in E("GLOSS_LANGS", "en,hi,mr,gu").split(",") if x.strip()]
     limit = a.limit or int(E("GLOSS_MAX_LEMMAS_PER_RUN", "120"))
     batch_n = max(1, int(E("GLOSS_BATCH", "8")))

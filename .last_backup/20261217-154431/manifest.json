@@ -1,0 +1,6 @@
+{
+ "files": [
+  "job/review_agent.py",
+  "job/glossary_ai_daily.py"
+ ]
+}

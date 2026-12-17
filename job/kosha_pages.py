@@ -53,7 +53,7 @@ def load_profile(name):
     return p
 
 
-JOB_FIELDS = ('{_id, name, slug, url, workCode, credit, layout, cacheTag, pdfFirst, pdfLast, status, '
+JOB_FIELDS = ('{_id, name, slug, url, workCode, credit, layout, cacheTag, pdfFirst, pdfLast, status, priority, '
               '"langAbbr": langAbbr[]{label, lang}, "refAbbr": refAbbr[]{label, meaning}, "gramAbbr": gramAbbr[]{label, pos, linga}}')
 
 
@@ -61,10 +61,45 @@ def profile_from_job(d):
     """A `koshaJob` document (made by the review website's "Add kosha" tab) -> the same profile dict as a kosha/<name>.json file."""
     return {"_name": d["slug"], "_job": d["_id"], "id": d["slug"], "name": d["name"], "short_name": d["name"],
             "url": d["url"], "pdf_url": d["url"], "work_code": d.get("workCode") or "", "credit": d.get("credit") or "",
-            "layout": d.get("layout") or "", "cache_tag": d.get("cacheTag") or "", "pdf_first": d.get("pdfFirst"), "pdf_last": d.get("pdfLast"), "source_status": "verify",
+            "layout": d.get("layout") or "", "cache_tag": d.get("cacheTag") or "", "pdf_first": d.get("pdfFirst"), "pdf_last": d.get("pdfLast"), "_priority": d.get("priority") or 0, "source_status": "verify",
             "language_abbreviations": {a["label"]: a["lang"] for a in d.get("langAbbr") or [] if a.get("label") and a.get("lang")},
             "gram_abbreviations": {a["label"]: {k: a[k] for k in ("pos", "linga") if a.get(k)} for a in d.get("gramAbbr") or [] if a.get("label")},
             "reference_abbreviations": {a["label"]: a["meaning"] for a in d.get("refAbbr") or [] if a.get("label") and a.get("meaning")}}
+
+
+def _count_ai(kosh, n):
+    """Pages sent to the AI today (UTC); the website shows it next to "My koshas"."""
+    if n <= 0:
+        return
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    try:
+        cur = kosh.query('*[_id == "koshaQuotaDay"][0]{day, pages}') or {}
+        pages = (int(cur.get("pages") or 0) if cur.get("day") == day else 0) + n
+        kosh.mutate([{"createOrReplace": {"_id": "koshaQuotaDay", "_type": "koshaQuotaDay", "day": day, "pages": pages}}])
+    except Exception as e:
+        print(f"(page counter not saved: {' '.join(str(e).split())[:100]})")
+
+
+def _notify(text):
+    """Optional Telegram message. Set the repository secrets TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID; without them nothing happens."""
+    tok, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+    if not (tok and chat):
+        return
+    try:
+        import urllib.parse, urllib.request
+        body = urllib.parse.urlencode({"chat_id": chat, "text": str(text)[:3500]}).encode()
+        urllib.request.urlopen(urllib.request.Request(f"https://api.telegram.org/bot{tok}/sendMessage", data=body), timeout=15).read()
+    except Exception as e:
+        print(f"(notification not sent: {' '.join(str(e).split())[:120]})")
+
+
+def _halted(kosh, prof):
+    """'paused' / 'stopped' when a reviewer pressed Pause / Stop on the website (else ''). Never raises."""
+    try:
+        cur = kosh.query('*[_id == $id][0].status', {"id": prof["_job"]})
+    except Exception:
+        return ""
+    return cur if cur in ("paused", "stopped") else ""
 
 
 def report(prof, unset=None, **fields):
@@ -614,10 +649,91 @@ def cmd_run(prof, a):
         _run(prof, a)
     except SystemExit as e:
         report(prof, status="error", message=str(e.code)[:300])
+        _notify(f"❌ {prof['_name']}: {str(e.code)[:300]}")
         raise
     except Exception as e:
         report(prof, status="error", message=" ".join(str(e).split())[:300])
+        _notify(f"❌ {prof['_name']}: {' '.join(str(e).split())[:300]}")
         raise
+
+
+ST_FIELDS = "{nextPage, carry, skippedPages, draftsNew, draftsAdd, mainHead, retryPages, rereadFrom, rereadTo}"
+
+
+def _prepare_reread(prof, kosh, st, first, last):
+    """Read pages again (from the website): forget the saved readings of those pages, remove their drafts that are still
+    in To review, and continue reading from the first of them (later pages come from the saved readings, no AI)."""
+    lo, hi = max(first, int(st.get("rereadFrom") or first)), min(last, int(st.get("rereadTo") or last))
+    out = _out(prof)
+    for p in range(lo, hi + 1):
+        f = out / f"p{p:04d}.json"
+        if f.exists():
+            f.unlink()
+    kosh.mutate([{"delete": {"query": '*[_type == "' + kz.DRAFT_TYPE + '" && kosha == $k && status == "pending" && rawText[0].page >= $a && rawText[0].page <= $b]',
+                             "params": {"k": prof["id"], "a": lo, "b": hi}}}])
+    nxt = min(int(st.get("nextPage") or first), lo)
+    skipped = [x for x in (st.get("skippedPages") or []) if not (lo <= int(x) <= hi)]
+    kosh.mutate([{"patch": {"id": prof["_job"], "set": {"nextPage": nxt, "pagesRead": nxt - first, "skippedPages": skipped},
+                            "unset": ["rereadFrom", "rereadTo", "carry"]}}])
+    print(f"{prof['_name']}: pages {lo}-{hi} will be read again")
+    return kosh.query('*[_id == $id][0]' + ST_FIELDS, {"id": prof["_job"]}) or {}
+
+
+def _retry_skipped(prof, kosh, st, first, last):
+    """Read again only the pages the AI skipped earlier (button "Re-read N skipped pages" on the website)."""
+    todo = sorted({int(x) for x in (st.get("retryPages") or [])})
+    next_page = int(st.get("nextPage") or first)
+    total = last - first + 1
+    out, lazy = _out(prof), {"main": st.get("mainHead") or ""}
+    lk = kz.Lookup(kosh)
+    lk.probe()
+    if not lk.enabled:
+        sys.exit("Koshalaya lookup is off (check KOSHALAYA_PROJECT_ID / KOSHALAYA_TOKEN)")
+    report(prof, status="reading", message=f"Re-reading {len(todo)} skipped pages", pagesTotal=total)
+    import fitz
+    doc = fitz.open(str(fetch_pdf(prof.get("pdf_url") or prof["url"], TMP / f"{prof['id']}.pdf")))
+    chain = [kz.E("KOSHA_MODEL") or kz.E("GEMINI_MODEL")] + [m.strip() for m in (kz.E("KOSHA_FALLBACK_MODELS") or kz.E("GEMINI_FALLBACK_MODELS")).split(",") if m.strip()]
+    pool = ai.Pool(models=chain)
+    hidden = bool(kosh.query('*[_id == $id][0].hidden', {"id": prof["_job"]}))
+    still, new_n, add_n, note = [], 0, 0, ""
+    for i, p in enumerate(todo):
+        halt = _halted(kosh, prof)
+        if halt:
+            still.extend(todo[i:])
+            note = f"{halt} by a reviewer"
+            break
+        try:
+            if p > len(doc):
+                raise IndexError(p)
+            raw = doc[p - 1].get_pixmap(dpi=int(os.environ.get("KOSHA_DPI", "150"))).tobytes("jpeg", jpg_quality=85)
+            data = pool.ask(SYSTEM, page_prompt(prof, lazy.get("main", "")), image=raw, mime="image/jpeg", validate=_check)
+        except ai.Exhausted:
+            still.extend(todo[i:])
+            note = "the AI is out of quota or overloaded"
+            break
+        except Exception as e:
+            print(f"page {p}: skipped again ({' '.join(str(e).split())[:120]})")
+            still.append(p)
+            continue
+        data["leaf"] = p
+        (out / f"p{p:04d}.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        _track_main(lazy, data)
+        docs, stats = build_drafts(prof, merge_entries(None, [data]), lk)
+        store_pages(kosh, prof, [data])
+        if docs:
+            if hidden:
+                for d in docs:
+                    d["hidden"] = True
+            kosh.mutate([{"createIfNotExists": d} for d in docs])
+        new_n, add_n = new_n + stats["new"], add_n + stats["add"]
+        print(f"page {p}: {len(data['entries'])} entries (re-read)", flush=True)
+    cur = _halted(kosh, prof)
+    status = cur or ("drafts_ready" if next_page > last else "reading")
+    msg = f"{len(todo) - len(still)} of {len(todo)} skipped pages read again" + (f"; {len(still)} still skipped" if still else "") + (f" ({note})" if note else "")
+    extra = {"quotaHitAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())} if note.startswith("the AI is out of quota") else {}
+    report(prof, unset=["retryPages"], status=status, skippedPages=still, message=msg,
+           draftsNew=int(st.get("draftsNew") or 0) + new_n, draftsAdd=int(st.get("draftsAdd") or 0) + add_n, **extra)
+    print(f"{prof['_name']}: {msg}")
 
 
 def _run(prof, a):
@@ -631,7 +747,12 @@ def _run(prof, a):
     ensure_job(prof, r)
     first, last = r
     total = last - first + 1
-    st = kosh.query('*[_id == $id][0]{nextPage, carry, skippedPages, draftsNew, draftsAdd, mainHead}', {"id": prof["_job"]}) or {}
+    st = kosh.query('*[_id == $id][0]{nextPage, carry, skippedPages, draftsNew, draftsAdd, mainHead, retryPages}', {"id": prof["_job"]}) or {}
+    if st.get("rereadFrom"):                               # "Read pages again" was pressed in the settings of this book
+        st = _prepare_reread(prof, kosh, st, first, last)
+    if st.get("retryPages"):                              # "Re-read skipped pages" was pressed on the website
+        _retry_skipped(prof, kosh, st, first, last)
+        return
     nxt = max(int(st.get("nextPage") or first), first)
     if nxt > last:
         print(f"{prof['_name']}: every page is done")
@@ -642,6 +763,9 @@ def _run(prof, a):
     cum_new, cum_add = int(st.get("draftsNew") or 0), int(st.get("draftsAdd") or 0)
     limit = a.max_pages or int(os.environ.get("KOSHA_MAX_PAGES_PER_RUN") or 150)
     chunk = max(1, int(os.environ.get("KOSHA_CHECKPOINT_PAGES") or 20))
+    if _halted(kosh, prof):                              # paused / stopped while this run was waiting to start: do not flip it back to "reading"
+        print(f"{prof['_name']}: {_halted(kosh, prof)} on the website, nothing to do in this run")
+        return
     report(prof, status="reading", message="Reading pages", pagesTotal=total, pagesRead=nxt - first)
     lk = kz.Lookup(kosh)
     lk.probe()
@@ -661,6 +785,8 @@ def _run(prof, a):
         return lazy["pool"].ask(SYSTEM, page_prompt(prof, lazy.get("main", "")), image=raw, mime="image/jpeg", validate=_check)
 
     done_to, ai_used, stopped, run_docs, n = nxt - 1, 0, "", [], nxt
+    halt = ""
+    counted = 0
     while n <= last and not stopped:
         main0 = lazy.get("main", "")
         pages, p = [], n
@@ -675,6 +801,10 @@ def _run(prof, a):
             if data is None:
                 if ai_used >= limit:
                     stopped = "page limit of this run"
+                    break
+                halt = _halted(kosh, prof)                   # Pause / Stop pressed on the website: end the run before the next page
+                if halt:
+                    stopped = f"{halt} by a reviewer"
                     break
                 ai_used += 1
                 try:
@@ -719,19 +849,32 @@ def _run(prof, a):
                   "message": ("Every page is read. The drafts are in the Glossary tab." if finished else
                               f"{done_to - first + 1} of {total} pages read; drafts so far are in the Glossary tab" + (f" (stopped: {stopped})" if stopped else "; the next run continues"))}
         fields["mainHead"] = lazy.get("main", "")
+        if stopped.startswith("the AI is out of quota"):
+            fields["quotaHitAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if carry:
             fields["carry"] = json.dumps(carry, ensure_ascii=False)
-        cur = kosh.query('*[_id == $id][0].status', {"id": prof["_job"]})
-        if cur == "stopped":                                  # stopped on the website: keep the progress, end the run
-            fields["status"] = "stopped"
-            fields["message"] = f"Stopped after page {done_to}; progress and drafts so far are kept. Press Read more now to continue."
-            stopped = "stopped by a reviewer"
+        cur = halt or _halted(kosh, prof)
+        if cur:                                               # paused / stopped on the website: keep the progress, end the run
+            halt = cur
+            fields["status"] = cur
+            fields["message"] = f"{cur.capitalize()} after page {done_to}; progress and drafts so far are kept. Press Resume to continue."
+            stopped = f"{cur} by a reviewer"
         report(prof, unset=None if carry else ["carry"], **fields)
+        if finished:
+            _notify(f"✅ {prof['_name']}: every page is read. The drafts are in the Glossary tab.")
+        elif stopped.startswith("the AI is out of quota"):
+            _notify(f"⏳ {prof['_name']}: the AI quota is used up after page {done_to}. The next daily run continues.")
         print(f"checkpoint: pages up to {done_to} done; {len(docs)} drafts written (new {stats['new']}, add {stats['add']}, "
               f"skipped {dict((k, v) for k, v in stats.items() if k.endswith('skipped'))})", flush=True)
+        _count_ai(kosh, ai_used - counted)
+        counted = ai_used
         n = done_to + 1
     if stopped and done_to < nxt:
-        report(prof, status="reading", message=f"Stopped before the first page: {stopped}. The next run continues.")
+        if halt:
+            report(prof, status=halt, message=f"{halt.capitalize()} before the first page; progress is kept. Press Resume to continue.")
+        else:
+            report(prof, status="reading", message=f"Stopped before the first page: {stopped}. The next run continues.",
+                   **({"quotaHitAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())} if stopped.startswith("the AI is out of quota") else {}))
     if run_docs:
         Path(f"kosha_drafts_{prof['id']}.json").write_text(json.dumps(run_docs, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"{prof['_name']}: pages {nxt}-{done_to} done in this run ({ai_used} read by the AI){'; stopped: ' + stopped if stopped else ''}")
@@ -772,6 +915,7 @@ def cmd_auto(a):
     if not profs:
         print("nothing to do: no kosha in kosha/enabled.txt and none waiting in the review website.")
         return
+    profs.sort(key=lambda x: -(x.get("_priority") or 0))     # High priority books first (stable: the rest keeps its order)
     seen = set()
     for prof in profs:
         key = book_key(prof)
