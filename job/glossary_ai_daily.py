@@ -170,6 +170,7 @@ def run_draft(a):
         return
     used = used_lemmas(kosh)
     have = set(kosh.query('*[_type == "glossaryDraft"].lemma') or [])
+    have |= set(kosh.query('*[_type == "draftArchive"].lemmas[]') or [])
     rows = sorted(((l, i) for l, i in used.items() if i["count"] >= min_count and l not in have), key=lambda x: -x[1]["count"])
     todo = []
     for i in range(0, len(rows), 100):

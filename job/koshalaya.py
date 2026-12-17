@@ -99,6 +99,11 @@ class Sanity:
         return r.json()["result"]
 
     def mutate(self, mutations):
+        if any(m.get("createIfNotExists", {}).get("_type") == "glossaryDraft" for m in mutations):
+            gone = set(self.query('*[_type == "draftArchive"].ids[]') or [])   # never re-create an archived draft
+            mutations = [m for m in mutations if m.get("createIfNotExists", {}).get("_id") not in gone]
+            if not mutations:
+                return None
         if not self.tok:
             raise SystemExit(f"{self.name}: the token secret is missing (needs Editor rights to write).")
         for i in range(0, len(mutations), 50):
